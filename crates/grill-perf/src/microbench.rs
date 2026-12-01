@@ -1296,7 +1296,8 @@ pub fn bus_normalization(world: u32) -> Option<Rational> {
     if world < 2 {
         return None;
     }
-    reduce(u128::from(2 * (world - 1)), u128::from(world))
+    // Inspection also derives this for a rejected world, so widen before doubling.
+    reduce(2 * u128::from(world - 1), u128::from(world))
 }
 
 /// Descriptive derivation for a rank-scoped operation. Both bandwidth values
@@ -1918,9 +1919,10 @@ fn e3_bounds(tolerance: Tolerance, ref_max: f64, e2: &[f64; 4]) -> Option<[f64; 
         .then_some(bounds)
 }
 
+/// Closed form of `sum(0..bound)`; the empty range of a rejected zero bound sums to zero.
 fn reference_sum(bound: u32) -> u64 {
     let n = u64::from(bound);
-    n * (n - 1) / 2
+    n * n.saturating_sub(1) / 2
 }
 
 /// One measured acquisition yields one exact statistic: the arithmetic mean of

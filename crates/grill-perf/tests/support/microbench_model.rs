@@ -468,6 +468,48 @@ fn operation_admission_and_byte_definitions_are_unchanged() {
 }
 
 #[test]
+fn rejected_rank_world_keeps_exact_bus_normalization() {
+    // An unadmitted world above 2^31 keeps its exact 2*(world-1)/world
+    // normalization; the doubling must not overflow the declared u32.
+    let normalization = ratio(8_589_934_588, 4_294_967_295);
+    assert_eq!(bus_normalization(u32::MAX), Some(normalization));
+    let mut collective = frozen_operation(AdapterId::NcclAllreduceSum);
+    if let Operation::AllReduce { world, .. } = &mut collective {
+        *world = u32::MAX;
+    }
+    let report = derived(
+        &collective,
+        &required_clock(AdapterId::NcclAllreduceSum),
+        ratio(1_000_000_000, 1),
+    )
+    .unwrap();
+    assert_eq!(report.bus_normalization, normalization);
+    assert_eq!(
+        report.bus_bandwidth_bps,
+        ratio(18_014_398_501_093_376, 4_294_967_295)
+    );
+}
+
+#[test]
+fn rejected_zero_bound_reports_drift_without_arithmetic_failure() {
+    // A rejected zero bound sums the empty range, whose closed form is zero:
+    // the drifted operation is reported, not turned into an arithmetic failure.
+    let mut empty = cpu_artifact(cpu_samples());
+    if let Operation::SumU64 { bound, .. } = &mut empty.operation {
+        *bound = 0;
+    }
+    empty.correctness = Correctness::ExactSum {
+        reference: SUM_REFERENCE_ID.into(),
+        computed: "0".into(),
+        bound: "0".into(),
+        passed: true,
+    };
+    let findings = check_artifact(None, &empty);
+    assert!(findings.invalid.contains(&Reason::IdentityDrift));
+    assert!(!findings.invalid.contains(&Reason::CorrectnessFailed));
+}
+
+#[test]
 fn allowance_minimums_are_derived_from_the_frozen_cells() {
     // CPU reference: 4096 elements x (2 warmups + 5 iterations) and one u64
     // payload.

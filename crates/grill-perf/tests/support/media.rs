@@ -1291,7 +1291,8 @@ fn capture_cancellation_cleans_descendants_and_does_not_launch_replacements() {
         .spawn()
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !f.root.path("descendants").exists() {
+    // The redirection creates the file before printf writes the pid line.
+    while !fs::read_to_string(f.root.path("descendants")).is_ok_and(|pids| pids.ends_with('\n')) {
         assert!(std::time::Instant::now() < deadline, "runner never started");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
