@@ -1,4 +1,5 @@
 mod acquisition;
+mod audit;
 mod bundle;
 mod capacity;
 mod envelope;
@@ -63,6 +64,8 @@ enum Command {
         #[command(subcommand)]
         command: startup::Command,
     },
+    /// Audit a declared A1/B/A2 measurement triple into a promotion verdict, offline.
+    Audit(audit::Options),
     /// Record the default or explicitly selected bounded workload with native evidence.
     Baseline(study::BaselineOptions),
     /// Compare a declared serving change using the verified baseline settings.
@@ -165,6 +168,15 @@ fn execute(cli: Cli) -> model::Result<u8> {
         Command::Startup { command } => startup::execute(command),
         Command::Capacity { command } => capacity::execute(command),
         Command::Media { command } => media::execute(command),
+        Command::Audit(options) => {
+            let report = audit::audit(&options)?;
+            if options.json {
+                print_json(&report)?;
+            } else {
+                print!("{}", audit::markdown(&report));
+            }
+            Ok(report.exit())
+        }
         Command::Baseline(options) => {
             let report = study::baseline(&options)?;
             show_study(&report, options.json)

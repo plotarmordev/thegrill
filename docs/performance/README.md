@@ -99,6 +99,11 @@ not comparable. Endpoints, models and collectors may differ. The
 [output identity contract](CONTRACT.md#output-identity) defines admission and
 what is compared.
 
+`grill-perf audit A1 B A2` turns three declared per-cell receipts or capture
+roots into a PROMOTE / HOLD_NOISY / REJECT_REGRESSION / REJECT_PARITY verdict
+with a drift guard, paired bootstrap interval, signed-rank test, output-hash
+parity and a peak-memory budget. See [A/B/A2 promotion audit](AUDIT.md).
+
 ### Default scope and budget
 
 The versioned `baseline-v2.json` workload, the default for `baseline --workload`,

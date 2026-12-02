@@ -1500,6 +1500,26 @@ pub fn acquisition_runs(root: &Path) -> Result<Vec<Option<PathBuf>>> {
         .collect())
 }
 
+/// A complete verified capture's identity and each acquisition's directory and median, in order.
+pub fn acquisition_medians(root: &Path) -> Result<(String, Vec<(String, f64)>)> {
+    let verified = load(root)?;
+    if verified.manifest.status != CaptureStatus::Complete
+        || verified.observations.len() != ACQUISITIONS
+    {
+        return Err("capture is incomplete: every acquisition needs a verified median".into());
+    }
+    Ok((
+        verified.sha256,
+        verified
+            .manifest
+            .acquisitions
+            .into_iter()
+            .map(|acquisition| acquisition.directory)
+            .zip(verified.observations)
+            .collect(),
+    ))
+}
+
 pub fn compare(baseline: &Path, candidate: &Path, reference: Option<&Path>) -> Report {
     let mut report = Report::new(candidate.join("report.json"));
     report.baseline_path = Some(baseline.to_owned());

@@ -417,6 +417,48 @@ fn single_field_reference_improves_and_preserves_report_scope() {
 }
 
 #[test]
+fn audit_reads_verified_capture_roots_and_leaves_compare_unchanged() {
+    let temp = Temp::new();
+    single_field_triple(&temp);
+    schedule(&temp, STEADY.map(|us| us / 2), STEADY, [GAP_MS, GAP_MS]);
+    let before = compare_captures(&temp, "a", "b", Some("a2"));
+    let audit = |first: &str, second: &str, third: &str| {
+        command()
+            .arg("audit")
+            .arg(temp.path(first))
+            .arg(temp.path(second))
+            .arg(temp.path(third))
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    let output = audit("a", "b", "a2");
+    assert_eq!(output.status.code(), Some(0));
+    let report = decoded(&output);
+    assert_eq!(report["verdict"], "PROMOTE", "{report}");
+    assert_eq!(report["cells"], 8);
+    assert_eq!(
+        report["metric"],
+        "median_achieved_completion_tokens_per_second"
+    );
+    assert_eq!(report["a1"]["source"], "capture");
+    assert_eq!(
+        report["a1"]["sha256"],
+        file_hash(&temp.path("a/capture.json"))
+    );
+    assert_eq!(report["parity"]["status"], "PARITY_UNAVAILABLE");
+    assert_eq!(report["memory"]["status"], "MEM_UNAVAILABLE");
+    assert_eq!(report["effect"]["cells_better"], 8);
+    assert_eq!(report["drift"]["status"], "DRIFT_OK");
+    assert_eq!(
+        compare_captures(&temp, "a", "b", Some("a2")).stdout,
+        before.stdout
+    );
+    // B as the repeated baseline drifts far beyond any gain, so it must not promote.
+    assert_ne!(audit("a", "a2", "b").status.code(), Some(0));
+}
+
+#[test]
 fn single_field_reference_disagreement_is_inconclusive() {
     let temp = Temp::new();
     single_field_triple(&temp);
