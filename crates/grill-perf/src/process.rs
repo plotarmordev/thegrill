@@ -199,12 +199,37 @@ fn exited_pid(info: &libc::siginfo_t) -> libc::pid_t {
 /// The caller holds a program_signals::Guard through capture and publication.
 /// No wait/reader joins: normal-exit drainage uses the remaining run deadline.
 pub fn run(_guard: &program_signals::Guard, request: &Request<'_>) -> Output {
+    execute(
+        request,
+        program_signals::cancelled,
+        (
+            "collector cancelled before program launch",
+            "collector cancelled by SIGINT or SIGTERM",
+        ),
+    )
+}
+
+/// Runs a bounded child process without touching process-wide signal handlers.
+/// Used by background sensor probes whose parent already owns signal handling.
+pub fn run_with_cancel(request: &Request<'_>, cancelled: impl Fn() -> bool) -> Output {
+    execute(
+        request,
+        cancelled,
+        ("probe cancelled before launch", "probe cancelled"),
+    )
+}
+
+fn execute(
+    request: &Request<'_>,
+    cancelled: impl Fn() -> bool,
+    cancel_reasons: (&str, &str),
+) -> Output {
     use std::os::unix::process::CommandExt;
     let started = Instant::now();
     let mut run = Output::default();
-    if program_signals::cancelled() {
+    if cancelled() {
         run.cancelled = true;
-        run.fail("collector cancelled before program launch");
+        run.fail(cancel_reasons.0);
         return run;
     }
     let mut command = Command::new(request.program);
@@ -265,8 +290,8 @@ pub fn run(_guard: &program_signals::Guard, request: &Request<'_>) -> Output {
         ) {
             run.fail(format!("stderr read failed: {error}"));
         }
-        if program_signals::cancelled() && !run.cancelled {
-            run.fail("collector cancelled by SIGINT or SIGTERM");
+        if cancelled() && !run.cancelled {
+            run.fail(cancel_reasons.1);
             run.cancelled = true;
         }
         if cleanup_started.is_none() {

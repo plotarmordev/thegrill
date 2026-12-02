@@ -61,6 +61,8 @@ pub struct CommonArgs {
     pub auth_env: Option<String>,
     #[arg(long)]
     pub local_http: bool,
+    #[command(flatten)]
+    pub thermal: crate::thermal::GuardArgs,
 }
 #[derive(clap::Args)]
 pub struct Options {
@@ -85,6 +87,7 @@ struct Admitted {
     policy_sha256: Option<String>,
     schedule_budget: Option<ScheduleBudget>,
     acquisition_budget: Option<crate::acquisition::Budget>,
+    thermal: Option<crate::thermal::GuardConfig>,
 }
 
 #[derive(Serialize)]
@@ -124,6 +127,8 @@ pub struct PreflightReport<'a> {
     acquisition: Option<crate::acquisition::Protocol>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resources: Option<crate::serving_resources::Config>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thermal: Option<crate::thermal::PreflightConfig>,
 }
 
 pub fn preflight(o: &CommonArgs) -> Result<PreflightReport<'_>> {
@@ -157,6 +162,10 @@ pub fn preflight(o: &CommonArgs) -> Result<PreflightReport<'_>> {
         acquisition_budget: admitted.acquisition_budget,
         acquisition: admitted.workload.acquisition,
         resources: admitted.workload.resources,
+        thermal: admitted
+            .thermal
+            .as_ref()
+            .map(crate::thermal::GuardConfig::preflight_view),
     })
 }
 
@@ -176,6 +185,8 @@ pub struct Summary {
     pub reservation_publication_us: u64,
     pub ineligible_warmup_waves: usize,
     pub claim: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal: Option<crate::thermal::RunReceipt>,
 }
 pub fn execute(o: &Options) -> Result<Summary> {
     execute_inner(o, None)
@@ -398,6 +409,7 @@ fn admit(o: &CommonArgs) -> Result<Admitted> {
             }
         }
     }
+    let thermal = o.thermal.resolve()?;
     Ok(Admitted {
         source,
         source_sha256,
@@ -411,6 +423,7 @@ fn admit(o: &CommonArgs) -> Result<Admitted> {
         policy_bytes,
         schedule_budget,
         acquisition_budget,
+        thermal,
     })
 }
 
@@ -507,7 +520,7 @@ fn execute_inner(o: &Options, deadline: Option<Instant>) -> Result<Summary> {
         (0, 0),
         o.json,
         metrics::Budget::default(),
-        deadline,
+        (deadline, admitted.thermal.as_ref()),
     )
 }
 
@@ -544,8 +557,22 @@ pub fn resume(root: &std::path::Path, json: bool) -> Result<Summary> {
         (history.count, history.next_wave),
         json,
         metrics_budget,
-        None,
+        (None, None),
     )
+}
+
+async fn wait_thermal(rx: &mut Option<watch::Receiver<bool>>) {
+    match rx {
+        Some(rx) => {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.wait_for(|tripped| *tripped).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending().await,
+    }
 }
 
 #[expect(clippy::too_many_lines, reason = "predates the function-length limit")]
@@ -556,8 +583,9 @@ fn collect(
     cursor: (usize, usize),
     json: bool,
     mut metrics_budget: metrics::Budget,
-    deadline: Option<Instant>,
+    guards: (Option<Instant>, Option<&crate::thermal::GuardConfig>),
 ) -> Result<Summary> {
+    let (deadline, thermal) = guards;
     let (session, first_wave) = cursor;
     let url = wire::endpoint(&plan.endpoint, plan.local_http)?;
     let auth = wire::credential(plan.auth_env.as_deref())?;
@@ -596,6 +624,49 @@ fn collect(
             "continued-session-wave-observations-not-an-uninterrupted-timing-comparison"
         }
         .into(),
+        thermal: None,
+    };
+    let preflight_deadline = if thermal.is_some() && plan.version == 5 {
+        let allowance = crate::acquisition::budget(&plan.workload)?.wall_time_ceiling_us;
+        let acquisition_deadline = Instant::now()
+            .checked_add(Duration::from_micros(allowance))
+            .ok_or("acquisition deadline overflow")?;
+        Some(deadline.map_or(acquisition_deadline, |d| d.min(acquisition_deadline)))
+    } else {
+        deadline
+    };
+    let mut thermal_monitor = match thermal {
+        Some(config) => match config.start(std::sync::Arc::new(interrupted), preflight_deadline) {
+            crate::thermal::PreflightOutcome::Ready(monitor) => Some(monitor),
+            crate::thermal::PreflightOutcome::Blocked(receipt) => {
+                summary.status = crate::thermal::STOPPED_STATUS.into();
+                summary.thermal = Some(receipt);
+                evidence::publish(&session_dir, "run.json", &summary)?;
+                if session == 0 {
+                    evidence::publish(root, "run.json", &summary)?;
+                }
+                return Ok(summary);
+            }
+            crate::thermal::PreflightOutcome::Interrupted(receipt) => {
+                summary.status = "interrupted".into();
+                summary.thermal = Some(receipt);
+                evidence::publish(&session_dir, "run.json", &summary)?;
+                if session == 0 {
+                    evidence::publish(root, "run.json", &summary)?;
+                }
+                return Ok(summary);
+            }
+            crate::thermal::PreflightOutcome::Deadline(receipt) => {
+                summary.status = "budget-exhausted".into();
+                summary.thermal = Some(receipt);
+                evidence::publish(&session_dir, "run.json", &summary)?;
+                if session == 0 {
+                    evidence::publish(root, "run.json", &summary)?;
+                }
+                return Ok(summary);
+            }
+        },
+        None => None,
     };
     let operation = runtime.block_on(async {
         let client = wire::client(plan.local_http, plan.pool_max_idle_per_host)?;
@@ -609,18 +680,21 @@ fn collect(
             .flatten();
         let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).map_err(|_| "cannot subscribe to interrupt signal")?;
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|_| "cannot subscribe to termination signal")?;
+        let mut thermal_rx = thermal_monitor.as_ref().map(crate::thermal::LiveMonitor::subscribe);
         let mut sequence = crate::sequence::State::default();
         let capture_origin = Instant::now();
         let mut resource_session = crate::serving_resources::Session::new(root, plan, plan_hash, capture_origin);
         let deadline = if plan.version == 5 {
             let allowance = crate::acquisition::budget(&plan.workload)?.wall_time_ceiling_us;
             let acquisition_deadline = capture_origin.checked_add(Duration::from_micros(allowance)).ok_or("acquisition deadline overflow")?;
+            let acquisition_deadline = preflight_deadline.map_or(acquisition_deadline, |d| d.min(acquisition_deadline));
             Some(deadline.map_or(acquisition_deadline, |d| d.min(acquisition_deadline)))
         } else { deadline };
         let body_context = wire::BodyContext::from(plan);
         let acquisition_operation = async {
         for spec in &plan.waves[first_wave..] {
             if interrupted() { summary.status = "interrupted".into(); break; }
+            if thermal_monitor.as_ref().is_some_and(crate::thermal::LiveMonitor::tripped) { summary.status = crate::thermal::STOPPED_STATUS.into(); break; }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) { summary.status = "budget-exhausted".into(); break; }
             let admission = match deadline {
                 Some(deadline) => match lifecycle::admission_bounded(&session_dir, deadline)? {
@@ -644,6 +718,7 @@ fn collect(
             let hashes = requests.iter().map(|r| evidence::digest(r.as_bytes())).collect();
             let reservation = Reservation { version: if matches!(plan.version, 4 | 5) { 2 } else { 1 }, plan_sha256: plan_hash.into(), wave: spec.clone(), requests, request_sha256: hashes };
             if interrupted() { summary.status = "interrupted".into(); break; }
+            if thermal_monitor.as_ref().is_some_and(crate::thermal::LiveMonitor::tripped) { summary.status = crate::thermal::STOPPED_STATUS.into(); break; }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) { summary.status = "budget-exhausted".into(); break; }
             let reservation_start = Instant::now();
             let dir = evidence::wave_dir(root, spec.index);
@@ -662,7 +737,7 @@ fn collect(
                 _ => None,
             };
             let before_overhead_us = telemetry_start.map_or(0, wire::us);
-            let (stop, cancellation) = watch::channel(interrupted());
+            let (stop, cancellation) = watch::channel(interrupted() || thermal_monitor.as_ref().is_some_and(crate::thermal::LiveMonitor::tripped));
             let mut tasks = JoinSet::new();
             let mut tool_expectation = sequence.tool_expectation(&plan.workload, spec)?;
             let preparation_us = wire::us(preparation).saturating_sub(before_overhead_us);
@@ -671,7 +746,7 @@ fn collect(
             let (mut settled, schedule_fatal) = if spec.lanes.is_some() {
                 let scenario_deadline = origin + Duration::from_millis(u64::from(plan.workload.limits.total_ms));
                 let scenario_deadline = deadline.map_or(scenario_deadline, |d| d.min(scenario_deadline));
-                dispatch_schedule(&client, prepared, (&settings, &plan.workload.limits), spec, (origin, scenario_deadline), (&mut signal, &mut terminate), (&stop, &cancellation)).await?
+                dispatch_schedule(&client, prepared, (&settings, &plan.workload.limits), spec, (origin, scenario_deadline), (&mut signal, &mut terminate, &mut thermal_rx), (&stop, &cancellation)).await?
             } else {
                 for (lane, request) in prepared.into_iter().enumerate() {
                     tasks.spawn(wire::collect(client.clone(), request, plan.workload.limits.clone(), settings[lane].clone(), wire::CollectContext {
@@ -685,6 +760,7 @@ fn collect(
                         biased;
                         _ = signal.recv(), if !*cancellation.borrow() => { let _ = stop.send(true); },
                         _ = terminate.recv(), if !*cancellation.borrow() => { let _ = stop.send(true); },
+                        _ = wait_thermal(&mut thermal_rx), if !*cancellation.borrow() => { let _ = stop.send(true); },
                         result = tasks.join_next() => {
                             let Some(result) = result else { break; };
                             let collected = result.map_err(|_| "collector task failed; wave reservation retained but no success claimed")?;
@@ -767,9 +843,15 @@ fn collect(
             if wave.attempts.iter().any(|a| a.status == Status::Complete && a.sequence.as_ref().is_some_and(|check| !crate::sequence::passed(check))) {
                 summary.status = "stopped-after-sequence-check".into(); break;
             }
+            let thermal_tripped = thermal_monitor
+                .as_ref()
+                .is_some_and(crate::thermal::LiveMonitor::tripped);
             if let Some(reason) = schedule_fatal {
                 summary.status = match reason {
                     crate::schedule::Reason::Deadline => "budget-exhausted",
+                    crate::schedule::Reason::Cancelled if thermal_tripped => {
+                        crate::thermal::STOPPED_STATUS
+                    }
                     crate::schedule::Reason::Cancelled => "interrupted",
                     _ => "stopped-after-response-failure",
                 }.into();
@@ -780,6 +862,7 @@ fn collect(
             if plan.version >= 3 && (invalid_response || (!eligible && wave.attempts.iter().all(|a| a.status == Status::Complete))) {
                 summary.status = "stopped-after-ineligible-response".into(); break;
             }
+            if thermal_tripped { summary.status = crate::thermal::STOPPED_STATUS.into(); break; }
             if network_failed { summary.status = "stopped-after-response-failure".into(); break; }
             if interrupted() { summary.status = "interrupted".into(); break; }
             if budget_expired { summary.status = "budget-exhausted".into(); break; }
@@ -787,8 +870,14 @@ fn collect(
         }
         Ok::<(), String>(())
         }.await;
-        // Always drain the caller-owned observer before the terminal run receipt,
-        // including errors, cancellation, local publication and incomplete groups.
+        // Always stop background thermal sensors and drain the resource observer
+        // before the terminal run receipt, including errors and cancellation.
+        if let Some(receipt) = thermal_monitor.take().map(crate::thermal::LiveMonitor::finish) {
+            if receipt.tripped && summary.status == "completed" {
+                summary.status = crate::thermal::STOPPED_STATUS.into();
+            }
+            summary.thermal = Some(receipt);
+        }
         let resource_result = resource_session.finish(acquisition_operation.is_err() || summary.status != "completed").await;
         acquisition_operation?;
         resource_result?;
@@ -829,13 +918,14 @@ async fn dispatch_schedule(
     signals: (
         &mut tokio::signal::unix::Signal,
         &mut tokio::signal::unix::Signal,
+        &mut Option<watch::Receiver<bool>>,
     ),
     cancellation: (&watch::Sender<bool>, &watch::Receiver<bool>),
 ) -> Result<(Vec<wire::Collected>, Option<crate::schedule::Reason>)> {
     use crate::schedule::{Reason, State};
     let (settings, limits) = controls;
     let (origin, deadline) = window;
-    let (signal, terminate) = signals;
+    let (signal, terminate, thermal_rx) = signals;
     let (stop, cancellation) = cancellation;
     let lanes = spec.lanes.as_deref().ok_or("missing schedule lanes")?;
     let mut state = State::new(lanes);
@@ -845,7 +935,8 @@ async fn dispatch_schedule(
     let mut tasks = JoinSet::<wire::Collected>::new();
     let mut task_failed = false;
     loop {
-        if interrupted() || *cancellation.borrow() {
+        let thermal_now = thermal_rx.as_ref().is_some_and(|rx| *rx.borrow());
+        if interrupted() || *cancellation.borrow() || thermal_now {
             state.fail(Reason::Cancelled);
         }
         if Instant::now() >= deadline {
@@ -871,7 +962,10 @@ async fn dispatch_schedule(
                 }
             }
         }
-        if interrupted() || *cancellation.borrow() {
+        if interrupted()
+            || *cancellation.borrow()
+            || thermal_rx.as_ref().is_some_and(|rx| *rx.borrow())
+        {
             state.fail(Reason::Cancelled);
         }
         if Instant::now() >= deadline {
@@ -882,7 +976,10 @@ async fn dispatch_schedule(
         }
         while let Some(lane) = state.ready(wire::us(origin)) {
             // Recheck between admissions, not only at the start of this iteration.
-            if interrupted() || *cancellation.borrow() {
+            if interrupted()
+                || *cancellation.borrow()
+                || thermal_rx.as_ref().is_some_and(|rx| *rx.borrow())
+            {
                 state.fail(Reason::Cancelled);
                 break;
             }
@@ -923,11 +1020,12 @@ async fn dispatch_schedule(
             biased;
             _ = signal.recv(), if state.fatal.is_none() => { state.fail(Reason::Cancelled); },
             _ = terminate.recv(), if state.fatal.is_none() => { state.fail(Reason::Cancelled); },
+            _ = wait_thermal(thermal_rx), if state.fatal.is_none() => { state.fail(Reason::Cancelled); },
             event = notifications.recv() => {
                 match event { Some(event) => state.notify(event), None => state.fail(Reason::NotificationFailed) }
             },
             result = tasks.join_next(), if !tasks.is_empty() => {
-                if interrupted() || *cancellation.borrow() { state.fail(Reason::Cancelled); }
+                if interrupted() || *cancellation.borrow() || thermal_rx.as_ref().is_some_and(|rx| *rx.borrow()) { state.fail(Reason::Cancelled); }
                 if Instant::now() >= deadline { state.fail(Reason::Deadline); }
                 while let Ok(event) = notifications.try_recv() { state.notify(event); }
                 match result {

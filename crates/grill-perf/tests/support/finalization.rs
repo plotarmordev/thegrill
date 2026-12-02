@@ -22,6 +22,7 @@ fn fixture(selected: bool) -> (PathBuf, Capture) {
         client_placement: Some(Placement::SameHost),
         seconds: 1,
         json: false,
+        thermal: Default::default(),
     };
     let source = Builtin::BaselineV1.bytes();
     let workload = selection::workload(source).unwrap();

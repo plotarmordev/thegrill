@@ -453,7 +453,9 @@ published waves. The existing offline loader validates session ranges alongside
 the existing reservation, request, raw-body and wave checks. A continuation
 requires the latest session to end in `paused`, every prior range to be published,
 and every remaining wave directory to be absent. Open sessions and ambiguous
-reservations are blocked; failed or interrupted work is never retried.
+reservations are blocked; failed, interrupted or thermal-guard-stopped
+(`stopped-by-thermal-guard`, see [thermal and power guardrail](README.md#thermal-and-power-guardrail))
+work is never retried.
 A settled `local-failure` may retain its next wave's reservation without a wave
 receipt. Offline comparison preserves that reserved/unsettled state and the
 never-started suffix, but withholds medians and continuation. Published evidence

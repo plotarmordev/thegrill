@@ -46,6 +46,8 @@ pub struct BaselineOptions {
     pub seconds: u64,
     #[arg(long)]
     pub json: bool,
+    #[command(flatten)]
+    pub thermal: crate::thermal::GuardArgs,
 }
 
 #[derive(clap::Args)]
@@ -74,6 +76,8 @@ pub struct CheckOptions {
     /// With --change deployment only, and required there; it must equal the baseline's.
     #[arg(long, value_enum, required_if_eq("change", "deployment"))]
     pub client_placement: Option<Placement>,
+    #[command(flatten)]
+    pub thermal: crate::thermal::GuardArgs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
@@ -460,6 +464,16 @@ impl Report {
             Outcome::Regressed | Outcome::Inconclusive => 2,
         }
     }
+
+    pub fn live_exit(&self, is_check: bool) -> u8 {
+        if self.result != Outcome::Invalid
+            && self.stop_reason.as_deref() == Some(crate::thermal::STOPPED_STATUS)
+            && (!is_check || self.candidate_capture_sha256.is_some())
+        {
+            return crate::thermal::EXIT;
+        }
+        self.exit()
+    }
 }
 
 fn declaration(bytes: &[u8]) -> Result<Deployment> {
@@ -571,7 +585,11 @@ fn inspect(
             .ok_or("complete acquisition has no positive finite throughput median")?;
         return Ok((CaptureStatus::Complete, Some(summary)));
     }
-    if status == "interrupted" || status == "budget-exhausted" || status == "paused" {
+    if status == "interrupted"
+        || status == "budget-exhausted"
+        || status == "paused"
+        || status == crate::thermal::STOPPED_STATUS
+    {
         Ok((CaptureStatus::Incomplete, None))
     } else {
         Ok((CaptureStatus::Invalid, None))
@@ -968,6 +986,7 @@ fn collect(
     workload: &[u8],
     selection: Option<&[u8]>,
     deadline: Instant,
+    thermal: &crate::thermal::GuardArgs,
 ) -> Result<()> {
     let started = deadline - Duration::from_secs(manifest.seconds);
     evidence::write(&root.join("workload.json"), workload)?;
@@ -995,6 +1014,7 @@ fn collect(
                 metrics_isolation: None,
                 auth_env: manifest.auth_env.clone(),
                 local_http: manifest.local_http,
+                thermal: thermal.clone(),
             },
             out: root.join(directory(index)),
             json: true,
@@ -1142,6 +1162,7 @@ fn preflight(
     }
     wire::endpoint(&options.endpoint, options.local_http)?;
     wire::credential(options.auth_env.as_deref())?;
+    options.thermal.resolve()?;
     if options.model.is_empty()
         || options.model.len() > 4096
         || options.model.chars().any(char::is_control)
@@ -1268,6 +1289,7 @@ pub fn baseline(options: &BaselineOptions) -> Result<Report> {
             source,
             selection_bytes,
             deadline,
+            &options.thermal,
         )?;
         let verified = load(&options.out)?;
         report.first_failure = verified.first_failure;
@@ -1417,6 +1439,7 @@ pub fn check(options: &CheckOptions) -> Result<Report> {
             &source,
             selection_bytes.as_deref(),
             deadline,
+            &options.thermal,
         )?;
         report = compare(&options.baseline, &options.out, None);
         // A complete deployment candidate has no verdict until its unchanged reference exists.
@@ -1457,6 +1480,7 @@ fn inherit(options: &CheckOptions, before: &Capture) -> BaselineOptions {
         client_placement: options.client_placement.or(before.client_placement),
         seconds: options.seconds,
         json: options.json,
+        thermal: options.thermal.clone(),
     }
 }
 
@@ -2083,6 +2107,8 @@ pub fn human(report: &Report) -> String {
             text.push_str("Stopped: a declared sequence semantic or strict check failed; performance timings remain separate observations, not a performance regression verdict.\n");
         } else if failure.acquisition_status == "budget-exhausted" {
             text.push_str("Stopped: the measurement budget expired. The unfinished request is retained; no further requests were sent.\n");
+        } else if failure.acquisition_status == crate::thermal::STOPPED_STATUS {
+            text.push_str("Stopped: the thermal guard stopped collection. Retained partial evidence stays valid; cool every node before starting a new capture.\n");
         } else if failure.status == Status::Complete && failure.usage.completion_tokens.is_none() {
             text.push_str("Stopped: the server did not report completion-token usage. No token estimate was substituted.\n");
         } else {

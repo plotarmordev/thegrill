@@ -220,3 +220,270 @@ fn decimals_parse_exactly_and_reject_ambiguous_text() {
     invalid.thermal_preflight_max_c = invalid.thermal_abort_c;
     assert!(replay(&invalid, &incident()).is_err());
 }
+
+struct MockSensor {
+    label: String,
+    readings: VecDeque<Result<live::Reading>>,
+    fallback: Result<live::Reading>,
+}
+
+impl MockSensor {
+    fn boxed(
+        label: &str,
+        readings: Vec<Result<live::Reading>>,
+        fallback: Result<live::Reading>,
+    ) -> Box<dyn live::Sensor> {
+        Box::new(Self {
+            label: label.into(),
+            readings: readings.into(),
+            fallback,
+        })
+    }
+}
+
+impl live::Sensor for MockSensor {
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn read(
+        &mut self,
+        _timeout: std::time::Duration,
+        _cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<live::Reading> {
+        self.readings
+            .pop_front()
+            .unwrap_or_else(|| self.fallback.clone())
+    }
+}
+
+fn reading(temp_c: i64, power_w: Option<i64>) -> Result<live::Reading> {
+    Ok(live::Reading {
+        temperature_c: Milli(temp_c),
+        power_w: power_w.map(Milli),
+    })
+}
+
+fn live_config(policy: live::SensorErrorPolicy) -> GuardConfig {
+    GuardArgs {
+        thermal_guard: true,
+        thermal_poll_interval_s: Some(Milli(50)),
+        thermal_sensor_timeout_s: Some(Milli(500)),
+        thermal_on_sensor_error: Some(policy),
+        thermal_cooldown_timeout_s: Some(Milli(1_000)),
+        ..GuardArgs::default()
+    }
+    .resolve()
+    .unwrap()
+    .unwrap()
+}
+
+#[test]
+fn sensor_csv_parser_handles_nvidia_smi_variants_and_rejects_bad_output() {
+    assert_eq!(
+        live::parse_sensor_reading(b"74, 48.50\n").unwrap(),
+        live::Reading {
+            temperature_c: Milli(74_000),
+            power_w: Some(Milli(48_500)),
+        }
+    );
+    assert_eq!(
+        live::parse_sensor_reading(b"74.25, [N/A]\r\n").unwrap(),
+        live::Reading {
+            temperature_c: Milli(74_250),
+            power_w: None,
+        }
+    );
+    assert_eq!(
+        live::parse_sensor_reading(b"71, [Not Supported]\n79.5, 62.75\n").unwrap(),
+        live::Reading {
+            temperature_c: Milli(79_500),
+            power_w: Some(Milli(62_750)),
+        }
+    );
+    assert_eq!(
+        live::parse_sensor_reading(b"63.1256\n").unwrap(),
+        live::Reading {
+            temperature_c: Milli(63_126),
+            power_w: None,
+        }
+    );
+    for bad in [
+        &b""[..],
+        b"   \n",
+        b"\xff\xfe",
+        b"Failed to initialize NVML\n",
+        b"74, badpower\n",
+        b"74, 50, extra\n",
+        b"250, 50\n",
+        b"-60, 50\n",
+        b"70, -1\n",
+        b"70, 200000\n",
+    ] {
+        assert!(live::parse_sensor_reading(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn guard_args_opt_in_and_sensor_label_parsing() {
+    assert!(GuardArgs::default().resolve().unwrap().is_none());
+
+    let default_guard = GuardArgs {
+        thermal_guard: true,
+        ..GuardArgs::default()
+    }
+    .resolve()
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        default_guard.on_sensor_error,
+        live::SensorErrorPolicy::FailClosed
+    );
+    assert_eq!(default_guard.preflight_view().nodes, vec!["local"]);
+
+    let multi = GuardArgs {
+        thermal_sensor_cmd: vec![
+            "node-a=echo 70, 40".into(),
+            "nvidia-smi --query-gpu=temperature.gpu,power.draw --format=csv,noheader,nounits"
+                .into(),
+        ],
+        power_abort_w: Some(Milli(65_000)),
+        ..GuardArgs::default()
+    }
+    .resolve()
+    .unwrap()
+    .unwrap();
+    assert_eq!(multi.preflight_view().nodes, vec!["node-a", "sensor-1"]);
+    assert_eq!(multi.limits.power_abort_w, Some(Milli(65_000)));
+
+    let duplicate = GuardArgs {
+        thermal_sensor_cmd: vec!["peer=echo 70".into(), "peer=echo 71".into()],
+        ..GuardArgs::default()
+    };
+    assert!(duplicate.resolve().is_err());
+
+    let bad_interval = GuardArgs {
+        thermal_guard: true,
+        thermal_poll_interval_s: Some(Milli(10)),
+        ..GuardArgs::default()
+    };
+    assert!(bad_interval.resolve().is_err());
+}
+
+#[test]
+fn multi_node_mock_sensors_cool_down_and_trip_per_node() {
+    let config = live_config(live::SensorErrorPolicy::FailClosed);
+    let sensors = vec![
+        MockSensor::boxed(
+            "node-a",
+            vec![reading(65_000, Some(40_000))],
+            reading(65_000, Some(40_000)),
+        ),
+        MockSensor::boxed(
+            "node-b",
+            vec![
+                reading(80_000, Some(48_000)),
+                reading(76_000, Some(44_000)),
+                reading(79_000, Some(52_000)),
+                reading(83_000, Some(68_000)),
+            ],
+            reading(83_000, Some(68_000)),
+        ),
+    ];
+    let cancelled = std::sync::Arc::new(|| false);
+    let monitor = match live::start_with_sensors(config, sensors, cancelled, None) {
+        PreflightOutcome::Ready(monitor) => monitor,
+        _ => panic!("expected preflight to cool down and succeed"),
+    };
+    let mut rx = monitor.subscribe();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rx.wait_for(|tripped| *tripped),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    });
+    assert!(monitor.tripped());
+    let receipt = monitor.finish();
+    assert_eq!(receipt.preflight.outcome, "cooled");
+    assert_eq!(receipt.preflight.polls, 2);
+    assert_eq!(receipt.preflight.start_c, Some(Milli(80_000)));
+    assert_eq!(receipt.preflight.end_c, Some(Milli(76_000)));
+    assert!(receipt.tripped);
+    assert_eq!(receipt.trip_reason.as_deref(), Some("temperature_ceiling"));
+    let trip = receipt.trip.as_ref().unwrap();
+    assert_eq!(trip.node, "node-b");
+    assert_eq!(trip.observed, Some(Milli(83_000)));
+    assert_eq!(receipt.nodes.len(), 2);
+}
+
+#[test]
+fn sensor_error_policies_and_preflight_interruption_behave_deterministically() {
+    let closed = live_config(live::SensorErrorPolicy::FailClosed);
+    let failing = vec![MockSensor::boxed(
+        "local",
+        vec![],
+        Err("probe failed".into()),
+    )];
+    match live::start_with_sensors(closed, failing, std::sync::Arc::new(|| false), None) {
+        PreflightOutcome::Blocked(receipt) => {
+            assert!(receipt.tripped);
+            assert_eq!(receipt.trip_reason.as_deref(), Some("sensor_error"));
+            assert_eq!(receipt.preflight.outcome, "blocked");
+            assert_eq!(receipt.sensor_errors, 1);
+            assert_eq!(receipt.preflight.start_c, None);
+        }
+        _ => panic!("expected fail-closed preflight block"),
+    }
+
+    let open = live_config(live::SensorErrorPolicy::FailOpen);
+    let failing = vec![MockSensor::boxed(
+        "local",
+        vec![],
+        Err("probe failed".into()),
+    )];
+    match live::start_with_sensors(open, failing, std::sync::Arc::new(|| false), None) {
+        PreflightOutcome::Ready(monitor) => {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let receipt = monitor.finish();
+            assert!(!receipt.tripped);
+            assert_eq!(receipt.preflight.outcome, "degraded");
+            assert!(receipt.sensor_errors >= 1);
+            assert!(receipt.last_sensor_error.is_some());
+        }
+        _ => panic!("expected fail-open preflight to proceed in degraded mode"),
+    }
+
+    // Parent interrupt during cooldown returns Interrupted, not Blocked.
+    let mut cfg = live_config(live::SensorErrorPolicy::FailClosed);
+    cfg.limits.thermal_cooldown_timeout_s = Milli(10_000);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let trigger = flag.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        trigger.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let hot = vec![MockSensor::boxed(
+        "local",
+        vec![],
+        reading(81_000, Some(50_000)),
+    )];
+    match live::start_with_sensors(
+        cfg,
+        hot,
+        std::sync::Arc::new(move || flag.load(std::sync::atomic::Ordering::SeqCst)),
+        None,
+    ) {
+        PreflightOutcome::Interrupted(receipt) => {
+            assert!(!receipt.tripped);
+            assert_eq!(receipt.preflight.outcome, "interrupted");
+        }
+        _ => panic!("expected Interrupted outcome"),
+    }
+}

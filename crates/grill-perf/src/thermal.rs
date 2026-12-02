@@ -1,8 +1,15 @@
-//! Deterministic thermal and power guard decisions over a recorded sensor trace.
+//! Deterministic thermal and power guard decisions for offline trace replay
+//! and live run collection.
 //!
-//! Offline only: no sensor is read and no request is dispatched. Arithmetic is
-//! integer thousandths on the trace's own timestamps, so one trace and one set
-//! of limits always produce one receipt.
+//! Arithmetic is integer thousandths on monotonic timestamps, so one trace and
+//! one set of limits always produce one receipt.
+mod live;
+
+pub use live::{
+    GuardArgs, GuardConfig, LiveMonitor, PreflightConfig, PreflightOutcome, RunReceipt,
+    STOPPED_STATUS, format_run_summary,
+};
+
 use crate::{
     evidence,
     model::{OrNull, Result},
@@ -78,7 +85,8 @@ impl<'de> Deserialize<'de> for Milli {
     }
 }
 
-#[derive(clap::Args, Clone, Debug, Serialize)]
+#[derive(clap::Args, Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limits {
     /// Hottest temperature in C at which collection may start.
     #[arg(long, default_value = "78", value_name = "C")]
@@ -104,7 +112,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         if self.thermal_preflight_max_c >= self.thermal_abort_c
             || self.thermal_cooldown_timeout_s.0 < 0
             || self.thermal_ramp_abort_c_per_s.0 <= 0
@@ -191,7 +199,7 @@ pub struct Receipt {
 }
 
 /// Rounds to the nearest integer, halves away from zero; `denominator` is positive.
-fn nearest(numerator: i128, denominator: i128) -> Milli {
+pub(super) fn nearest(numerator: i128, denominator: i128) -> Milli {
     Milli(((2 * numerator + numerator.signum() * denominator) / (2 * denominator)) as i64)
 }
 
@@ -216,24 +224,38 @@ fn trip(
     }
 }
 
-struct Breaker<'a> {
+pub(super) struct Breaker<'a> {
     limits: &'a Limits,
-    samples: u64,
-    sum: i128,
-    min: i64,
-    max: i64,
-    max_power: Option<i64>,
+    pub(super) samples: u64,
+    pub(super) sum: i128,
+    pub(super) min: i64,
+    pub(super) max: i64,
+    pub(super) max_power: Option<i64>,
     /// Steepest full-window rise as (milli-C, milliseconds).
-    max_ramp: Option<(i64, u64)>,
+    pub(super) max_ramp: Option<(i64, u64)>,
     /// The newest raw temperatures, at most three, oldest first.
     raw: VecDeque<i64>,
     /// Median-of-three temperatures still inside the ramp window, oldest first.
     filtered: VecDeque<(u64, i64)>,
 }
 
-impl Breaker<'_> {
+impl<'a> Breaker<'a> {
+    pub(super) fn new(limits: &'a Limits) -> Self {
+        Self {
+            limits,
+            samples: 0,
+            sum: 0,
+            min: i64::MAX,
+            max: i64::MIN,
+            max_power: None,
+            max_ramp: None,
+            raw: VecDeque::new(),
+            filtered: VecDeque::new(),
+        }
+    }
+
     /// Hard ceilings act on the raw sample; only the ramp rule is filtered.
-    fn observe(&mut self, sample: &Sample) -> Option<Trip> {
+    pub(super) fn observe(&mut self, sample: &Sample) -> Option<Trip> {
         let limits = self.limits;
         let temperature = sample.temperature_c.0;
         self.samples += 1;
@@ -345,17 +367,7 @@ pub fn replay(limits: &Limits, samples: &[Sample]) -> Result<Receipt> {
     let (preflight, in_flight) = preflight.ok_or(
         "thermal trace ends during the pre-flight cooldown, before the gate opens or times out",
     )?;
-    let mut breaker = Breaker {
-        limits,
-        samples: 0,
-        sum: 0,
-        min: i64::MAX,
-        max: i64::MIN,
-        max_power: None,
-        max_ramp: None,
-        raw: VecDeque::new(),
-        filtered: VecDeque::new(),
-    };
+    let mut breaker = Breaker::new(limits);
     for sample in &samples[in_flight..] {
         tripped = breaker.observe(sample);
         if tripped.is_some() {

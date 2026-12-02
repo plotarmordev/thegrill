@@ -230,6 +230,8 @@ pub struct Options {
     pub eviction_journal: Option<PathBuf>,
     #[arg(long)]
     pub out: PathBuf,
+    #[command(flatten)]
+    pub thermal: crate::thermal::GuardArgs,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -299,6 +301,7 @@ fn common(options: &Options, workload: PathBuf) -> run::CommonArgs {
         metrics_isolation: options.metrics_isolation.clone(),
         auth_env: options.auth_env.clone(),
         local_http: options.local_http,
+        thermal: options.thermal.clone(),
     }
 }
 fn collection_error(native: Option<String>, journal: Option<String>) -> Option<String> {
@@ -532,8 +535,15 @@ pub fn inspect(root: &Path) -> Result<Report> {
                         || loaded.history.open
                         || loaded.history.last_status.as_deref() != Some("completed")
                     {
-                        row.reasons
-                            .push("native acquisition did not complete normally".into());
+                        row.reasons.push(
+                            if loaded.history.last_status.as_deref()
+                                == Some(crate::thermal::STOPPED_STATUS)
+                            {
+                                "native acquisition stopped by thermal guard".into()
+                            } else {
+                                "native acquisition did not complete normally".into()
+                            },
+                        );
                     }
                     let mut dispatched = 0u64;
                     for (spec, wave) in loaded.plan.waves.iter().zip(&loaded.waves) {
@@ -693,9 +703,20 @@ pub fn execute(command: Command) -> Result<u8> {
         }
         Command::Run(options) => {
             let report = collect(&options)?;
+            let thermal_stopped = report.cells.iter().any(|c| {
+                c.reasons
+                    .iter()
+                    .any(|r| r == "native acquisition stopped by thermal guard")
+            });
             let complete = report.cells.iter().all(|c| c.state == "successful_tested");
             crate::print_json(&report)?;
-            Ok(if complete { 0 } else { 2 })
+            Ok(if complete {
+                0
+            } else if thermal_stopped {
+                crate::thermal::EXIT
+            } else {
+                2
+            })
         }
         Command::Inspect { capture } => {
             crate::print_json(&inspect(&capture)?)?;

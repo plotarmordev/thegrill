@@ -271,6 +271,7 @@ pub fn history(
                     | "budget-exhausted"
                     | "stopped-after-ineligible-response"
                     | "stopped-after-sequence-check"
+                    | crate::thermal::STOPPED_STATUS
             ) || (end.status.starts_with("completed") && end_wave != plan.waves.len())
                 || (plan.version < 3
                     && matches!(
@@ -279,6 +280,18 @@ pub fn history(
                     ))
                 || (end.status == "stopped-after-sequence-check"
                     && !crate::acquisition::conversation(&plan.workload))
+                || (end.status == crate::thermal::STOPPED_STATUS
+                    && !end
+                        .thermal
+                        .as_ref()
+                        .is_some_and(|t| t.tripped && t.trip.is_some()))
+                || end.thermal.as_ref().is_some_and(|t| {
+                    t.version != 1
+                        || t.tripped != t.trip.is_some()
+                        || t.trip_reason.as_deref()
+                            != t.trip.as_ref().map(|trip| trip.reason.as_str())
+                        || (t.tripped && end.status.starts_with("completed"))
+                })
             {
                 return Err("invalid session terminal status".into());
             }

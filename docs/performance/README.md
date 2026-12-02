@@ -1473,6 +1473,45 @@ derives generated-token throughput: a response reporting generated tokens is a
 retained failure. The subcommand is experimental and first shipped in v0.7.0;
 every receipt names it as such.
 
+## Thermal and power guardrail
+
+Live serving collection (`run`, `baseline`, `check` and `capacity run`) supports
+an opt-in pre-flight cooldown gate and in-flight thermal/power circuit breaker.
+Enable it with `--thermal-guard` or by passing any `--thermal-*` or
+`--power-abort-w` flag; when omitted, no sensor runs and receipts remain
+unchanged.
+
+| Control | Flag | Default |
+|---|---|---|
+| Enable with default local `nvidia-smi` | `--thermal-guard` | off |
+| Custom or multi-node sensor command (repeatable, optional `LABEL=COMMAND`) | `--thermal-sensor-cmd` | local `nvidia-smi` |
+| Sensor poll interval / hard per-poll timeout | `--thermal-poll-interval-s` / `--thermal-sensor-timeout-s` | `1` s / `5` s |
+| Missing, failing or timed-out sensor policy | `--thermal-on-sensor-error` | `fail-closed` (`fail-open` optional) |
+| Pre-flight ceiling and cooldown wait (`0` fails immediately) | `--thermal-preflight-max-c` / `--thermal-cooldown-timeout-s` | `78` C / `300` s |
+| In-flight temperature and optional power ceilings | `--thermal-abort-c` / `--power-abort-w` | `82` C / off |
+| Median-filtered ramp limit, window and arming floor | `--thermal-ramp-abort-c-per-s` / `--thermal-ramp-window-s` / `--thermal-ramp-arm-c` | `0.25` C/s / `10` s / `78` C |
+
+Before the first wave, the guard waits until every configured sensor is at or
+below `--thermal-preflight-max-c` (or fails without sending workload traffic if
+the cooldown timeout expires). In flight, one background thread per sensor polls
+with a hard process-group timeout and immediately cancels active requests if a
+ceiling or armed ramp limit trips. Each sensor command prints `TEMP_C[,POWER_W]`
+per line (matching `nvidia-smi --query-gpu=temperature.gpu,power.draw --format=csv,noheader,nounits`);
+when a sensor emits multiple lines, the hottest temperature and highest power
+reading are used.
+
+A thermal block or abort exits with code **`4`**, records session status
+`stopped-by-thermal-guard`, and retains partial wave evidence alongside the
+optional `thermal` block in `run.json`. Offline trace replay uses the same
+decision engine without reading live sensors:
+
+```sh
+grill-perf thermal replay trace.json --json
+```
+
+Sampled readings are not peaks between polls and do not replace hardware
+firmware protection.
+
 ## Deployment declarations and privacy
 
 `--deployment FILE` optionally records a closed JSON object with nullable

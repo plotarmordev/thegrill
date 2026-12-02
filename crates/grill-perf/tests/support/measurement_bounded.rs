@@ -132,6 +132,7 @@ fn bounded_capture_preserves_invalid_prefix_facts_but_not_missing_usage_guesses(
                 metrics_isolation: None,
                 auth_env: None,
                 local_http: true,
+                thermal: Default::default(),
             },
             out: temp.0.join("run"),
             json: true,
