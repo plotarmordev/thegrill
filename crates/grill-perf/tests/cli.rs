@@ -4041,3 +4041,5 @@ mod output_tests;
 mod serving_resource_tests;
 #[path = "support/systemone.rs"]
 mod systemone_tests;
+#[path = "support/thermal_cli.rs"]
+mod thermal_tests;

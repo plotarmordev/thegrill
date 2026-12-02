@@ -25,6 +25,7 @@ mod serving_resources;
 mod startup;
 mod study;
 mod systemone;
+mod thermal;
 mod wavfile;
 mod wire;
 
@@ -53,6 +54,11 @@ enum Command {
     Systemone {
         #[command(subcommand)]
         command: systemone::Command,
+    },
+    /// Replay a thermal and power trace through the guard's gate and breaker offline.
+    Thermal {
+        #[command(subcommand)]
+        command: thermal::Command,
     },
     /// Explicit bounded host resource observation and offline domain evidence.
     Resource {
@@ -164,6 +170,7 @@ fn print_json(value: &impl serde::Serialize) -> model::Result<()> {
 fn execute(cli: Cli) -> model::Result<u8> {
     match cli.command {
         Command::Systemone { command } => systemone::execute(command),
+        Command::Thermal { command } => thermal::execute(command),
         Command::Resource { command } => resources::execute(command),
         Command::Startup { command } => startup::execute(command),
         Command::Capacity { command } => capacity::execute(command),
