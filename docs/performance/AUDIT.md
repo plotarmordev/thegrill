@@ -19,7 +19,7 @@ grill-perf audit A1 B A2 [options]
 | `--drift-warn-percent F` | 1.5 | drift warning threshold |
 | `--drift-fail-percent F` | 3.0 | drift failure threshold |
 | `--max-mem-delta-gb F` | off | peak-memory budget in decimal GB |
-| `--require-parity` | off | hold when no output hashes exist |
+| `--require-parity` | off | hold unless every cell is hashed on A1, B and A2 |
 | `--json` | off | JSON report instead of Markdown |
 
 | Exit | Meaning |
@@ -102,9 +102,9 @@ both sides. The first matching row applies.
 | --- | --- |
 | PARITY_FAIL | a B hash differs from A1 |
 | BASELINE_PARITY_FAIL | an A2 hash differs from A1 |
-| PARITY_PASS | every cell hashed on A1 and B, all matched |
-| PARITY_UNAVAILABLE | no cell hashed on both A1 and B |
-| PARITY_PARTIAL | some cells hashed on both, all matched |
+| PARITY_PASS | every cell hashed on A1, B and A2, all matched |
+| PARITY_UNAVAILABLE | no cell hashed on both A1 and B, and none on both A1 and A2 |
+| PARITY_PARTIAL | some cells hashed on A1/B or A1/A2 without full three-arm coverage, all matched |
 
 ## Memory gate
 

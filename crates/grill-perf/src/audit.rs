@@ -52,7 +52,7 @@ pub struct Options {
     /// Peak-memory growth budget in decimal GB (10^9 bytes); unset reports growth ungated.
     #[arg(long)]
     max_mem_delta_gb: Option<f64>,
-    /// Withhold promotion unless every cell has an output hash on both A1 and B.
+    /// Withhold promotion unless every cell has an output hash on A1, B and A2.
     #[arg(long)]
     require_parity: bool,
     #[arg(long)]
@@ -127,7 +127,7 @@ pub enum EffectStatus {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ParityStatus {
     ParityPass,
-    /// Some cells lack a hash on A1 or B, so a difference could be hidden.
+    /// Some cells lack a hash on A1, B or A2, so a difference could be hidden.
     ParityPartial,
     ParityUnavailable,
     /// The candidate matches A1, but A2 does not reproduce A1's output.
@@ -684,9 +684,9 @@ fn parity(a1: &Receipt, b: &Receipt, a2: &Receipt) -> Parity {
             ParityStatus::ParityFail
         } else if baseline_matched < baseline_compared {
             ParityStatus::BaselineParityFail
-        } else if compared == total {
+        } else if compared == total && baseline_compared == total {
             ParityStatus::ParityPass
-        } else if compared == 0 {
+        } else if compared == 0 && baseline_compared == 0 {
             ParityStatus::ParityUnavailable
         } else {
             ParityStatus::ParityPartial
@@ -805,14 +805,14 @@ fn decide(
         ParityStatus::ParityPartial => {
             hold = true;
             reasons.push(format!(
-                "PARITY_PARTIAL: only {} of {} cells are hashed on both A1 and B",
-                parity.compared, parity.total
+                "PARITY_PARTIAL: incomplete hash coverage (A1/B {}/{}; A1/A2 {}/{})",
+                parity.compared, parity.total, parity.baseline_compared, parity.total
             ));
         }
         ParityStatus::ParityUnavailable if require_parity => {
             hold = true;
             reasons.push(
-                "PARITY_UNAVAILABLE: --require-parity needs output hashes on A1 and B".into(),
+                "PARITY_UNAVAILABLE: --require-parity needs output hashes on A1, B and A2".into(),
             );
         }
         ParityStatus::ParityUnavailable | ParityStatus::ParityPass => (),
@@ -1051,5 +1051,111 @@ mod tests {
         assert_eq!(decimal_size(1 << 30), "1.07 GB");
         assert_eq!(signed_size(-250_000_000), "-250.0 MB");
         assert_eq!(signed_size(1_500_000_000), "+1.50 GB");
+    }
+
+    fn test_receipt(count: usize, value: f64, hashes: Vec<Option<String>>) -> Receipt {
+        Receipt::admit(
+            "audit-receipt",
+            "0".repeat(64),
+            "tokens_per_second".into(),
+            Direction::HigherIsBetter,
+            None,
+            (0..count)
+                .zip(hashes)
+                .map(|(index, hash)| (format!("prompt-{index:03}"), value, hash)),
+        )
+        .unwrap()
+    }
+
+    fn test_hashes(count: usize, present: usize) -> Vec<Option<String>> {
+        (0..count)
+            .map(|index| (index < present).then(|| format!("{index:064x}")))
+            .collect()
+    }
+
+    #[test]
+    fn parity_gate_requires_all_three_arms_and_fails_closed_on_missing_hashes() {
+        let n = 12;
+        let full = test_hashes(n, n);
+        let empty = test_hashes(n, 0);
+        let half = test_hashes(n, 6);
+        let check = |a1_h: &[Option<String>], b_h: &[Option<String>], a2_h: &[Option<String>]| {
+            let a1 = test_receipt(n, 100.0, a1_h.to_vec());
+            let b = test_receipt(n, 105.0, b_h.to_vec());
+            let a2 = test_receipt(n, 100.0, a2_h.to_vec());
+            let eff = effect(&a1, &b, &a2);
+            let dr = drift(&a1, &a2, eff.gain_percent, 1.5, 3.0);
+            let mem = memory(&a1, &b, &a2, None);
+            let par = parity(&a1, &b, &a2);
+            let (opt_verdict, _) = decide(&dr, &eff, &par, &mem, false);
+            let (req_verdict, req_reasons) = decide(&dr, &eff, &par, &mem, true);
+            (par, opt_verdict, req_verdict, req_reasons)
+        };
+
+        let (par, opt, req, _) = check(&full, &full, &full);
+        assert_eq!(par.status, ParityStatus::ParityPass);
+        assert_eq!((par.total, par.compared, par.matched), (n, n, n));
+        assert_eq!((par.baseline_compared, par.baseline_matched), (n, n));
+        assert_eq!((opt, req), (Verdict::Promote, Verdict::Promote));
+
+        for a2_present in [0, 1, 6, 11] {
+            let a2_h = test_hashes(n, a2_present);
+            let (par, opt, req, reasons) = check(&full, &full, &a2_h);
+            assert_eq!(par.status, ParityStatus::ParityPartial);
+            assert_eq!((par.compared, par.matched), (n, n));
+            assert_eq!(
+                (par.baseline_compared, par.baseline_matched),
+                (a2_present, a2_present)
+            );
+            assert_eq!((opt, req), (Verdict::HoldNoisy, Verdict::HoldNoisy));
+            assert!(
+                reasons
+                    .iter()
+                    .any(|r| r.contains(&format!("A1/B {n}/{n}; A1/A2 {a2_present}/{n}")))
+            );
+        }
+
+        for b_present in [0, 11] {
+            let b_h = test_hashes(n, b_present);
+            let (par, opt, req, _) = check(&full, &b_h, &full);
+            assert_eq!(par.status, ParityStatus::ParityPartial);
+            assert_eq!((par.compared, par.matched), (b_present, b_present));
+            assert_eq!((par.baseline_compared, par.baseline_matched), (n, n));
+            assert_eq!((opt, req), (Verdict::HoldNoisy, Verdict::HoldNoisy));
+        }
+
+        let (par, opt, req, reasons) = check(&empty, &full, &full);
+        assert_eq!(par.status, ParityStatus::ParityUnavailable);
+        assert_eq!((par.compared, par.baseline_compared), (0, 0));
+        assert_eq!((opt, req), (Verdict::Promote, Verdict::HoldNoisy));
+        assert!(reasons.iter().any(|r| r.contains("A1, B and A2")));
+
+        let (par, opt, req, _) = check(&half, &full, &full);
+        assert_eq!(par.status, ParityStatus::ParityPartial);
+        assert_eq!((par.compared, par.baseline_compared), (6, 6));
+        assert_eq!((opt, req), (Verdict::HoldNoisy, Verdict::HoldNoisy));
+
+        let (par, opt, req, _) = check(&empty, &empty, &empty);
+        assert_eq!(par.status, ParityStatus::ParityUnavailable);
+        assert_eq!((opt, req), (Verdict::Promote, Verdict::HoldNoisy));
+
+        let mut bad_b = full.clone();
+        bad_b[3] = Some("b".repeat(64));
+        let mut bad_a2 = full.clone();
+        bad_a2[7] = Some("c".repeat(64));
+        let (par, opt, req, _) = check(&full, &bad_b, &bad_a2);
+        assert_eq!(par.status, ParityStatus::ParityFail);
+        assert_eq!(par.first_mismatch.as_ref().map(|m| m.index), Some(3));
+        assert_eq!(
+            par.baseline_first_mismatch.as_ref().map(|m| m.index),
+            Some(7)
+        );
+        assert_eq!((opt, req), (Verdict::RejectParity, Verdict::RejectParity));
+
+        let (par, opt, req, _) = check(&full, &empty, &bad_a2);
+        assert_eq!(par.status, ParityStatus::BaselineParityFail);
+        assert_eq!(par.compared, 0);
+        assert_eq!((par.baseline_compared, par.baseline_matched), (n, n - 1));
+        assert_eq!((opt, req), (Verdict::HoldNoisy, Verdict::HoldNoisy));
     }
 }

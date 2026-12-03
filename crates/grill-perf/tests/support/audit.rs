@@ -428,6 +428,115 @@ fn audit_rejects_invalid_receipts_and_thresholds() {
 }
 
 #[test]
+fn audit_missing_or_partial_a2_hashes_never_promote() {
+    let (a1, b, a2) = shape(12, 1.08);
+    let all = hashes(12);
+    let r_a1 = receipt(HIGHER, &a1, Some(&all), None);
+    let r_b = receipt(HIGHER, &b, Some(&all), None);
+    let r_a2_full = receipt(HIGHER, &a2, Some(&all), None);
+
+    let full = report([&r_a1, &r_b, &r_a2_full], &["--require-parity"], 0);
+    assert_eq!(full["verdict"], "PROMOTE");
+    assert_eq!(status(&full, "parity"), "PARITY_PASS");
+    assert_eq!(full["parity"]["total"], 12);
+    assert_eq!(full["parity"]["compared"], 12);
+    assert_eq!(full["parity"]["matched"], 12);
+    assert_eq!(full["parity"]["baseline_compared"], 12);
+    assert_eq!(full["parity"]["baseline_matched"], 12);
+
+    let r_a2_omitted = receipt(HIGHER, &a2, None, None);
+    let mut r_a2_all_null = r_a2_full.clone();
+    for cell in r_a2_all_null["cells"].as_array_mut().unwrap() {
+        cell["output_sha256"] = Value::Null;
+    }
+    let r_a2_eleven = receipt(HIGHER, &a2, Some(&all[..11]), None);
+    let mut r_a2_one_null = r_a2_full.clone();
+    r_a2_one_null["cells"][11]["output_sha256"] = Value::Null;
+
+    for (a2_case, expected_baseline) in [
+        (&r_a2_omitted, 0),
+        (&r_a2_all_null, 0),
+        (&r_a2_eleven, 11),
+        (&r_a2_one_null, 11),
+    ] {
+        for args in [&[][..], &["--require-parity"][..]] {
+            let held = report([&r_a1, &r_b, a2_case], args, 2);
+            assert_eq!(held["verdict"], "HOLD_NOISY");
+            assert_eq!(status(&held, "parity"), "PARITY_PARTIAL");
+            assert_eq!(held["parity"]["total"], 12);
+            assert_eq!(held["parity"]["compared"], 12);
+            assert_eq!(held["parity"]["matched"], 12);
+            assert_eq!(held["parity"]["baseline_compared"], expected_baseline);
+            assert_eq!(held["parity"]["baseline_matched"], expected_baseline);
+        }
+    }
+}
+
+#[test]
+fn audit_missing_a1_or_b_hashes_and_empty_digests_fail_closed() {
+    let (a1, b, a2) = shape(12, 1.08);
+    let all = hashes(12);
+    let r_a1 = receipt(HIGHER, &a1, Some(&all), None);
+    let r_b = receipt(HIGHER, &b, Some(&all), None);
+    let r_a2 = receipt(HIGHER, &a2, Some(&all), None);
+
+    // Missing A1 hashes (omitted or explicit null) hold when parity is required.
+    let r_a1_omitted = receipt(HIGHER, &a1, None, None);
+    let mut r_a1_null = r_a1.clone();
+    for cell in r_a1_null["cells"].as_array_mut().unwrap() {
+        cell["output_sha256"] = Value::Null;
+    }
+    for a1_case in [&r_a1_omitted, &r_a1_null] {
+        let held = report([a1_case, &r_b, &r_a2], &["--require-parity"], 2);
+        assert_eq!(held["verdict"], "HOLD_NOISY");
+        assert_eq!(status(&held, "parity"), "PARITY_UNAVAILABLE");
+        assert_eq!(held["parity"]["compared"], 0);
+        assert_eq!(held["parity"]["baseline_compared"], 0);
+    }
+
+    // Missing B hashes (omitted or explicit null) hold in both modes when A1 and A2 are hashed.
+    let r_b_omitted = receipt(HIGHER, &b, None, None);
+    let mut r_b_null = r_b.clone();
+    for cell in r_b_null["cells"].as_array_mut().unwrap() {
+        cell["output_sha256"] = Value::Null;
+    }
+    for b_case in [&r_b_omitted, &r_b_null] {
+        for args in [&[][..], &["--require-parity"][..]] {
+            let held = report([&r_a1, b_case, &r_a2], args, 2);
+            assert_eq!(held["verdict"], "HOLD_NOISY");
+            assert_eq!(status(&held, "parity"), "PARITY_PARTIAL");
+            assert_eq!(held["parity"]["compared"], 0);
+            assert_eq!(held["parity"]["baseline_compared"], 12);
+            assert_eq!(held["parity"]["baseline_matched"], 12);
+        }
+    }
+
+    // Empty string output_sha256 is rejected at receipt admission.
+    let mut r_a2_empty_str = r_a2.clone();
+    r_a2_empty_str["cells"][0]["output_sha256"] = json!("");
+    rejected([&r_a1, &r_b, &r_a2_empty_str], &["--require-parity"]);
+
+    // When both B and A2 disagree with A1, REJECT_PARITY wins and reports both mismatches.
+    let mut bad_b = all.clone();
+    bad_b[2] = "d".repeat(64);
+    let mut bad_a2 = all.clone();
+    bad_a2[9] = "e".repeat(64);
+    let both = report(
+        [
+            &r_a1,
+            &receipt(HIGHER, &b, Some(&bad_b), None),
+            &receipt(HIGHER, &a2, Some(&bad_a2), None),
+        ],
+        &["--require-parity"],
+        2,
+    );
+    assert_eq!(both["verdict"], "REJECT_PARITY");
+    assert_eq!(status(&both, "parity"), "PARITY_FAIL");
+    assert_eq!(both["parity"]["first_mismatch"]["index"], 2);
+    assert_eq!(both["parity"]["baseline_first_mismatch"]["index"], 9);
+}
+
+#[test]
 fn audit_output_is_byte_identical_across_runs() {
     let (a1, b, a2) = shape(128, 1.02);
     let receipts = [
