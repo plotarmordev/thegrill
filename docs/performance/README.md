@@ -1485,6 +1485,7 @@ unchanged.
 |---|---|---|
 | Enable with default local `nvidia-smi` | `--thermal-guard` | off |
 | Custom or multi-node sensor command (repeatable, optional `LABEL=COMMAND`) | `--thermal-sensor-cmd` | local `nvidia-smi` |
+| When a sensor reports [Apple GPU throttling](#apple-silicon-gpu-throttling) | `--thermal-on-gpu-cap record\|stop` | `record` |
 | Sensor poll interval / hard per-poll timeout | `--thermal-poll-interval-s` / `--thermal-sensor-timeout-s` | `1` s / `5` s |
 | Missing, failing or timed-out sensor policy | `--thermal-on-sensor-error` | `fail-closed` (`fail-open` optional) |
 | Pre-flight ceiling and cooldown wait (`0` fails immediately) | `--thermal-preflight-max-c` / `--thermal-cooldown-timeout-s` | `78` C / `300` s |
@@ -1495,7 +1496,7 @@ Before the first wave, the guard waits until every configured sensor is at or
 below `--thermal-preflight-max-c` (or fails without sending workload traffic if
 the cooldown timeout expires). In flight, one background thread per sensor polls
 with a hard process-group timeout and immediately cancels active requests if a
-ceiling or armed ramp limit trips. Each sensor command prints `TEMP_C[,POWER_W]`
+ceiling or armed ramp limit trips. A CSV sensor command prints `TEMP_C[,POWER_W]`
 per line (matching `nvidia-smi --query-gpu=temperature.gpu,power.draw --format=csv,noheader,nounits`);
 when a sensor emits multiple lines, the hottest temperature and highest power
 reading are used.
@@ -1511,6 +1512,68 @@ grill-perf thermal replay trace.json --json
 
 Sampled readings are not peaks between polls and do not replace hardware
 firmware protection.
+
+### Apple Silicon GPU throttling
+
+On the Mac serving the model, use the Xcode Command Line Tools to build the
+optional [read-only Apple probe](../../tools/apple-gpu-thermal.c) from the repository root.
+
+```sh
+cc -std=c11 -O2 tools/apple-gpu-thermal.c -framework CoreFoundation -framework IOKit -lIOReport -o apple-gpu-thermal
+./apple-gpu-thermal
+```
+
+Add `--thermal-sensor-cmd 'mac=./apple-gpu-thermal'` to the capture when running
+from that directory. For a remote server, run the probe on the serving Mac
+through the existing labeled sensor-command mechanism. It reads the hottest
+`PMU tdie*` temperature and the private IOReport channel `GPU_CLTM` without
+administrator privileges. Every detected die must return a valid temperature.
+A missing or invalid die reading fails the poll. If just the counter is unavailable,
+the probe returns the temperature with `gpu_cltm: null`. This counts as a sensor
+error. Under `--thermal-on-sensor-error fail-open`, valid temperature and power
+readings still enforce their limits on that poll. To guard wattage as well, use a
+sensor that supplies power.
+
+A JSON sensor command emits one object per poll.
+
+```json
+{"temperature_c":75.1,"gpu_cltm":{"capped_ticks":210,"uncapped_ticks":1790}}
+```
+
+The two unsigned counters are **cumulative**, in the same hardware ticks.
+The probe sums named `P<number>` states into capped ticks and `NO_CLTM` and
+`OFF` into uncapped ticks. JSON probes may also supply `power_w`. In offline
+v1 replay, add the same `gpu_cltm` object to each timestamped temperature sample.
+If the source stores *interval* residencies, sum every interval before resampling.
+
+By default the probe **records throttling and continues**. For comparisons that
+require an uncapped GPU, add `--thermal-on-gpu-cap stop` to stop the benchmark
+at the first poll showing new capped time (exit 4, reason `apple_gpu_cltm`).
+Live stop mode requires a counter baseline from at least one sensor on the
+preflight poll that admits the run. If the run would otherwise complete with zero
+measured counter intervals, its receipt reports `gpu_cltm_unobserved` and the
+CLI exits 4. Temperature-only nodes can participate alongside a counter-capable
+node. Offline stop mode rejects a trace if the sample that clears preflight lacks
+a counter baseline or if the trace would otherwise finish with zero measured
+intervals (exit 1). In default record mode, the first available counter reading
+can establish a baseline after preflight.
+Both policies enforce the temperature, ramp, and configured power ceilings. On
+a simultaneous cap and threshold crossing, `record` reports the threshold as
+the stop reason and `stop` reports the cap.
+
+Even a cap that clears between counter reads adds ticks. Replay receipts and
+per-node live summaries give the number of valid intervals (`gpu_cltm_intervals`). When a cap
+was observed, `gpu_cltm_cap` gives the first affected poll (`first_at_s`), its
+window length (`first_window_s`), its exact capped and uncapped ticks
+(`first_delta`), and the count of affected polls (`capped_intervals`).
+Temperature-only sensors supply no cap observations. A stalled, decreasing or missing
+counter after a baseline follows the live sensor-error policy. Offline replay
+rejects the unmeasurable interval. Each labeled probe has its own baseline.
+A positive delta means the GPU spent time capped between two hardware counter
+reads. Live `first_at_s` marks when the probe returned, and `first_window_s` is
+the elapsed time between probe returns. A slow or remote probe can return after
+the hardware read, and the cap may already have been active at the earlier read.
+A cap applies to the whole host, so overlapping requests can share it.
 
 ## Deployment declarations and privacy
 

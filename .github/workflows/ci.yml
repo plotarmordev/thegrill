@@ -39,6 +39,10 @@ jobs:
         with:
           toolchain: 1.98.0
           components: clippy
+      - name: Compile the optional Apple GPU thermal probe
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror tools/apple-gpu-thermal.c \
+            -framework CoreFoundation -framework IOKit -lIOReport -o "$RUNNER_TEMP/apple-gpu-thermal"
       - name: Build performance CLI
         run: cargo build -p grill-perf --locked
       - name: Test performance CLI

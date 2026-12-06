@@ -872,7 +872,8 @@ fn collect(
         }.await;
         // Always stop background thermal sensors and drain the resource observer
         // before the terminal run receipt, including errors and cancellation.
-        if let Some(receipt) = thermal_monitor.take().map(crate::thermal::LiveMonitor::finish) {
+        if let Some(monitor) = thermal_monitor.take() {
+            let receipt = monitor.finish(acquisition_operation.is_ok() && summary.status == "completed");
             if receipt.tripped && summary.status == "completed" {
                 summary.status = crate::thermal::STOPPED_STATUS.into();
             }
