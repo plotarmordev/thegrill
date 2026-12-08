@@ -365,8 +365,8 @@ pub fn shift(t: &Trace, sel: &[u32], boots: usize) -> J {
             Some(seq) => {
                 for (pos, &tok) in seq.iter().enumerate() {
                     member.insert(mkey(pi, tok), 1);
-                    if first.get(tok as u64).is_none() {
-                        first.insert(tok as u64, ((pi as u32) << 22) | pos as u32);
+                    if first.get(mkey(pi, tok)).is_none() {
+                        first.insert(mkey(pi, tok), pos as u32);
                     }
                 }
                 while i < order.len() && t.rounds[order[i] as usize].prompt_id == pid {
@@ -407,10 +407,11 @@ pub fn shift(t: &Trace, sel: &[u32], boots: usize) -> J {
                     continue;
                 }
                 n_rej += 1;
-                let earlier =
-                    |v: u32| v >> 22 == pi as u32 && (v & 0x003F_FFFF) < target_pos(&r, j) as u32;
+                // the same token rejected after an earlier occurrence in the same prompt
                 rep += u64::from(if has_seq {
-                    first.get(y).is_some_and(earlier)
+                    first
+                        .get(mkey(pi, x.target_tok))
+                        .is_some_and(|pos| pos < target_pos(&r, j) as u32)
                 } else {
                     seen.get(y).is_some()
                 });

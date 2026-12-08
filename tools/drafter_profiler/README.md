@@ -84,11 +84,12 @@ the trace comes from a summary. A view with missing inputs prints `n/a` and why,
 
 ## Checks
 
-`make` runs 18 Rust tests and `tests/cross_lang_parity.py`: the NumPy writer, the Zig writer and
-`pack` must produce identical bytes; the OPT-Tree DP is compared with brute-force enumeration;
-Leviathan acceptance equals `1 - TVD`; rank, entropy and class counts must sum to the reached
-slots; reports must be strict JSON with no non-finite number; corrupt and hostile inputs must only
-fail. `make bench` profiles a 99,995-slot trace in under 15 ms end to end.
+`make` runs 25 Rust tests and `tests/cross_lang_parity.py`: the NumPy writer, the Zig writer and
+`pack` must produce identical bytes; the emitter's `.dprf`, `.npz` and `.jsonl.gz` forms must
+round-trip byte for byte; the OPT-Tree DP is compared with brute-force enumeration; Leviathan
+acceptance equals `1 - TVD` whatever the record order; rank, entropy and class counts must sum to
+the reached slots; reports must be strict JSON with no non-finite number; corrupt and hostile
+inputs must only fail. `make bench` profiles a 99,995-slot trace in under 15 ms end to end.
 
 ## Limits
 

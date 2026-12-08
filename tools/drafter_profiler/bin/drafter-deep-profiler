@@ -3,19 +3,16 @@
 # once on macOS when it is missing. Linux takes the static binary staged by `make dist`.
 set -e
 pkg=$(cd "$(dirname "$0")/.." && pwd)
-mac="$pkg/target/release/drafter-deep-profiler"
-linux="$pkg/dist/drafter-deep-profiler-aarch64-unknown-linux-musl"
-if [ -x "$mac" ]; then
-    exec "$mac" "$@"
-fi
 case "$(uname -s)" in
     Darwin)
-        make -C "$pkg" build-mac >&2
-        exec "$mac" "$@"
+        bin="$pkg/target/release/drafter-deep-profiler"
+        [ -x "$bin" ] || make -C "$pkg" build-mac >&2
+        exec "$bin" "$@"
         ;;
     Linux)
-        [ -x "$linux" ] || { echo "drafter-deep-profiler: missing $linux (run 'make dist' on macOS first)" >&2; exit 127; }
-        exec "$linux" "$@"
+        bin="$pkg/dist/drafter-deep-profiler-aarch64-unknown-linux-musl"
+        [ -x "$bin" ] || { echo "drafter-deep-profiler: missing $bin (run 'make dist' on macOS first)" >&2; exit 127; }
+        exec "$bin" "$@"
         ;;
 esac
 echo "drafter-deep-profiler: unsupported platform $(uname -s)" >&2

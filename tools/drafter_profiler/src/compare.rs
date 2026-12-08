@@ -204,7 +204,8 @@ pub fn run(a: &Trace, b: &Trace, hw: &Hw, boots: usize, allow_partial: bool) -> 
     // 2x2 disagreement, sliced by A's target class and target entropy
     let (mut cells, mut by_class, mut by_h) = ([0u64; 4], [[0u64; 4]; 8], [[0u64; 4]; HB]);
     for &(_, sa, _, sb, _ja) in &both {
-        let c = 2 * u64::from(hit(a, sa)) + u64::from(hit(b, sb));
+        // cells read [both hit, only A hits, only B hits, neither hits]
+        let c = 2 * u64::from(!hit(a, sa)) + u64::from(!hit(b, sb));
         let x = a.slots[sa as usize];
         cells[c as usize] += 1;
         by_class[usize::from(x.tok_class_pair & 15).min(7)][c as usize] += 1;
@@ -356,6 +357,7 @@ pub fn run(a: &Trace, b: &Trace, hw: &Hw, boots: usize, allow_partial: bool) -> 
                         .collect(),
                     ),
                 ),
+                ("counts", J::A(cells.iter().map(|c| J::U(*c)).collect())),
                 (
                     "by_target_class",
                     J::A(

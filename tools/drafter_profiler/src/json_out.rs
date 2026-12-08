@@ -188,6 +188,7 @@ impl<'a> Parser<'a> {
                     if !self.eat(b':') {
                         return Err(self.err("expected ':'"));
                     }
+                    self.ws();
                     let val = self.value(depth + 1)?;
                     pairs.push((key, val));
                     self.ws();

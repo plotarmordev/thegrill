@@ -185,14 +185,19 @@ def _from_objects(header: dict | None, prompts, rounds) -> tuple:
     for obj in rounds:
         em.round(obj.pop("prompt_id"), obj.pop("anchor_pos"), **obj)
     (r, s, tk, sp, toks) = em.arrays()
-    return (r, s, tk, sp, toks, {k: v for (k, v) in (header or {"model_id": "imported", "drafter_id": "imported"}).items() if k in HEADER_KEYS + ("flags",)})
+    return (r, s, tk, sp, toks, {k: v for (k, v) in (header or {"model_id": "imported", "drafter_id": "imported"}).items() if k in HEADER_KEYS + ("flags", "custom_v")})
 
 
 def _load(src: Path) -> tuple:
     """`(rounds, slots, topk, spans, prompt_toks, header)` of a .dprf, .npz, .jsonl or .jsonl.gz trace."""
     if src.suffix == ".dprf":
         t = read_dprf(str(src))
-        return t["rounds"], t["slots"], t.get("topk"), t.get("spans"), t.get("prompt_toks"), {k: t["header"][k] for k in HEADER_KEYS + ("flags",)}
+        header = {k: t["header"][k] for k in HEADER_KEYS + ("flags",)}
+        if t["header"]["custom_v_offset"]:
+            with open(src, "rb") as f:
+                f.seek(t["header"]["custom_v_offset"])
+                header["custom_v"] = np.frombuffer(f.read(33 * 4), dtype="<f4").tolist()
+        return t["rounds"], t["slots"], t.get("topk"), t.get("spans"), t.get("prompt_toks"), header
     if src.suffix == ".npz":
         z = np.load(src)
         if "header" in z:
@@ -201,7 +206,7 @@ def _load(src: Path) -> tuple:
         rows = sorted(set(int(x) for x in z["prompt_id"]))
         if "prompt_ids" in z:
             assert len(z["prompt_ids"]) == len(rows), "one prompt_ids row per distinct prompt_id, in sorted order"
-        prompts = [(pid, z["prompt_ids"][r].tolist(), len(z["prompt_ids"][r])) for (r, pid) in enumerate(rows)]
+        prompts = [(pid, z["prompt_ids"][r].tolist(), len(z["prompt_ids"][r])) for (r, pid) in enumerate(rows)] if "prompt_ids" in z else []
         rounds = [
             {"prompt_id": int(z["prompt_id"][i]), "anchor_pos": int(z["anchor_pos"][i]), "target_tok": z["target_tok"][i], "draft_tok": z["draft_tok"][i], **{name: z[name][i] for name in z.files if name not in skip}}
             for i in range(len(z["target_tok"]))

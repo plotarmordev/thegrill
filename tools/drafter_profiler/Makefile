@@ -42,7 +42,7 @@ test-all: test
 bench: build-mac
 	python3 tests/bench_100k.py $(MAC)
 
-dist: build-spark
+dist: build-mac build-spark
 	mkdir -p $(DIST)
 	cp $(SPARK) $(DIST)/$(BIN)-aarch64-unknown-linux-musl
 	cp $(MAC) $(DIST)/$(BIN)-macos-arm64

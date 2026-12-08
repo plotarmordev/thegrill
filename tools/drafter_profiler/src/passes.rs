@@ -355,6 +355,7 @@ impl Acc {
         {
             add!(r1, r2);
         }
+        self.mid.extend(o.mid);
         self.gum.extend(o.gum);
         self.negent.extend(o.negent);
     }
@@ -451,9 +452,10 @@ fn scan_part(t: &Trace, part: &[u32]) -> Acc {
                 _ if f & S_IN_TOP128 != 0 => a.partial(j, 1),
                 _ => a.flagless[j] += 1,
             }
-            a.short[0] += u64::from(rank > 0 || f & (S_IN_TOP128 | S_IN_U384) != 0);
-            a.short[1] += u64::from((1..=128).contains(&rank) || f & S_IN_TOP128 != 0);
-            a.short[2] += u64::from(rank > 0 || f & S_IN_U384 != 0);
+            a.short[0] +=
+                u64::from(acc || (1..=384).contains(&rank) || f & (S_IN_TOP128 | S_IN_U384) != 0);
+            a.short[1] += u64::from(acc || (1..=128).contains(&rank) || f & S_IN_TOP128 != 0);
+            a.short[2] += u64::from(acc || (1..=384).contains(&rank) || f & S_IN_U384 != 0);
             a.short[3] += u64::from(!acc && (rank > 0 || f & (S_IN_TOP128 | S_IN_U384) != 0));
             for (bi, on) in [true, j == 0, body].into_iter().enumerate() {
                 if on {

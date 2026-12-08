@@ -76,6 +76,20 @@ def emitter(d: Path) -> None:
     convert(str(d / "flat.npz"), str(d / "flat.dprf"))
     (a, b) = (rep["summary"], json.loads(run("profile", str(d / "flat.dprf"), "--json"))["summary"])
     assert (a["k1_pct"], a["EL"], a["rounds"]) == (b["k1_pct"], b["EL"], b["rounds"]), "flat named arrays lost acceptance"
+    # a headerless NPZ without prompts still converts
+    np.savez(d / "bare.npz", **{k: v for (k, v) in flat.items() if k != "prompt_ids"})
+    convert(str(d / "bare.npz"), str(d / "bare.dprf"))
+    assert json.loads(run("validate", str(d / "bare.dprf"), "--json"))["valid"], "NPZ without prompt_ids"
+    # a trace that carries its own V curve keeps it through every form
+    em = TraceEmitter(str(d / "curve.dprf"), model_id="inkling-2-mini", drafter_id="emitter-check", hw_profile_id=0, custom_v=[1.5] + [3.0 + 0.4 * r for r in range(1, 33)])
+    em.round(prompt_id=0, anchor_pos=1, target_tok=[7, 7], draft_tok=[7, 8])
+    em.close()
+    raw = (d / "curve.dprf").read_bytes()
+    for form in ("npz", "jsonl.gz"):
+        convert(str(d / "curve.dprf"), str(d / f"curve.{form}"))
+        convert(str(d / f"curve.{form}"), str(d / f"curve_back.{form}.dprf"))
+        assert (d / f"curve_back.{form}.dprf").read_bytes() == raw, f"{form} round trip lost the V curve"
+    assert "HAS_CUSTOM_V" in json.loads(run("validate", str(d / "curve.dprf"), "--json"))["header"]["flags"]
     # a k1 / E[L] summary prices only the baseline exactly; every per-round row says which bound it is
     (d / "summary.json").write_text(json.dumps({"k1_pct": 63.0682, "E7": 1.40625, "rounds": 352}))
     convert(str(d / "summary.json"), str(d / "summary.dprf"))

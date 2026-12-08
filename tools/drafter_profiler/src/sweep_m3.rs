@@ -54,12 +54,13 @@ impl Law {
             }
             if tk[i].target_logp_t1.is_finite() {
                 ord_t[nt] = i as u8;
-                w[nt] = if tt > 0.0 {
+                // weights stay indexed by record, so sorting `ord_t` cannot detach them
+                w[i] = if tt > 0.0 {
                     (tk[i].target_logp_t1 as f64 / tt).exp()
                 } else {
                     0.0
                 };
-                tot += w[nt];
+                tot += w[i];
                 nt += 1;
             }
             if tk[i].draft_logp_t1.is_finite() {
@@ -74,16 +75,16 @@ impl Law {
         if tt > 0.0 {
             let mut cut = nt - 1;
             let mut cum = 0.0;
-            for c in 0..nt {
-                cum += w[c];
+            for (c, &rec) in ord_t[..nt].iter().enumerate() {
+                cum += w[rec as usize];
                 if cum >= pt * tot {
                     cut = c;
                     break;
                 }
             }
-            let norm: f64 = w[..=cut].iter().sum();
-            for c in 0..=cut {
-                l.p[ord_t[c] as usize] = w[c] / norm;
+            let norm: f64 = ord_t[..=cut].iter().map(|&rec| w[rec as usize]).sum();
+            for &rec in &ord_t[..=cut] {
+                l.p[rec as usize] = w[rec as usize] / norm;
             }
         } else {
             l.p[ord_t[0] as usize] = 1.0;

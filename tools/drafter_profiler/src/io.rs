@@ -261,6 +261,9 @@ fn check(t: &Trace) -> Result<(), String> {
                 r.k_accepted
             ));
         }
+        if k > MAX_K {
+            return Err(format!("round {i}: k_draft {k} exceeds {MAX_K}"));
+        }
         let a = r.slot_offset as u64;
         if a + k as u64 > t.slots.len() as u64 {
             return Err(format!(

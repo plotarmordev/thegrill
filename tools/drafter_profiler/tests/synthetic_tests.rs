@@ -1234,3 +1234,148 @@ fn summary_trace_labels_its_bounds() {
             && matches!(step_row(&plain, "8_top3_bucket_recovery"), J::N)
     );
 }
+
+#[test]
+fn sampling_law_follows_tokens_not_record_order() {
+    let rec = |(tok, t, d): (u32, f64, f64)| TopKRec {
+        tok_id: tok,
+        target_logp_t1: t.ln() as f32,
+        draft_logp_t1: d.ln() as f32,
+    };
+    let sorted = [rec((7, 0.5, 0.1)), rec((9, 0.3, 0.6)), rec((11, 0.2, 0.3))];
+    // the least likely target sits first in the file
+    let shuffled = [rec((11, 0.2, 0.3)), rec((7, 0.5, 0.1)), rec((9, 0.3, 0.6))];
+    // sum over tokens of min(p, q): whole nucleus, then a 0.75 nucleus that drops token 11
+    for (tk, nucleus, want) in [
+        (&sorted, 1.0, 0.6),
+        (&shuffled, 1.0, 0.6),
+        (&sorted, 0.75, 0.475),
+        (&shuffled, 0.75, 0.475),
+    ] {
+        let got = sweep_m3::leviathan(tk, 1.0, nucleus, 1.0, 1.0).unwrap();
+        assert!(
+            (got - want).abs() < 1e-6,
+            "nucleus {nucleus}: got {got} want {want}"
+        );
+    }
+}
+
+#[test]
+fn recurrence_counts_earlier_uses_inside_the_same_prompt() {
+    // token 5 opens prompt 0; prompt 1 uses it again before rejecting it, so both rejects repeat
+    // inside their own prompt although token 5 was first seen in prompt 0
+    let (mut rounds, mut slots) = (Vec::new(), Vec::new());
+    for i in 0..2 {
+        let (r, s) = chain(i, i as u32, 0, 3);
+        rounds.push(RoundRec { anchor_pos: 4, ..r });
+        slots.extend(s.into_iter().map(|x| SlotRec { target_tok: 5, ..x }));
+    }
+    let t = make(rounds, slots, |t| {
+        t.spans = Cow::Owned(vec![
+            PromptSpan {
+                prompt_id: 0,
+                tok_offset: 0,
+                prompt_len: 4,
+                total_len: 7,
+            },
+            PromptSpan {
+                prompt_id: 1,
+                tok_offset: 7,
+                prompt_len: 4,
+                total_len: 7,
+            },
+        ]);
+        t.prompt_toks = Cow::Owned(vec![5, 1, 2, 3, 5, 6, 6, 8, 9, 5, 10, 5, 6, 6]);
+        t.hdr.flags |= F_HAS_PROMPT_TOKENS;
+    });
+    let s = sam_shift::shift(&t, &all(&t), 50);
+    assert_eq!(num(&s, &["recurrence", "rejects"]), 2.0);
+    assert_eq!(num(&s, &["recurrence", "r_repeat_pct"]), 100.0);
+}
+
+#[test]
+fn disagreement_cells_follow_their_published_order() {
+    let a = marked(&[0, 0, 0, 1, 3, 2, 1], |_, x| x.draft_rank_of_target = 0);
+    let b = marked(&[0, 0, 0, 2, 0, 1, 1], |_, x| x.draft_rank_of_target = 0);
+    let c = compare::run(&a, &b, &hw::builtin("gb10_ink_0069a").unwrap(), 20, false).unwrap();
+    let J::A(order) = c.get("disagreement").unwrap().get("order").unwrap() else {
+        panic!("order")
+    };
+    assert_eq!(
+        order.iter().map(|n| n.str().unwrap()).collect::<Vec<_>>(),
+        [
+            "A_hit_B_hit",
+            "A_hit_B_miss",
+            "A_miss_B_hit",
+            "A_miss_B_miss"
+        ]
+    );
+    // over the slots both reached, round by round: neither x3; both then only B; only A;
+    // both then only A; both then neither
+    for (cell, want) in [3.0, 2.0, 1.0, 4.0].into_iter().enumerate() {
+        assert_eq!(
+            num(&c, &["disagreement", "counts", &cell.to_string()]),
+            want,
+            "cell {cell}"
+        );
+    }
+}
+
+#[test]
+fn sharded_scan_keeps_the_mid_probe_samples() {
+    // 40,000 slots scan in parallel shards; every shard's probe scores must survive the merge
+    let mut t = passes::geometric(0.6, 8, 5_000);
+    for x in t.slots.to_mut().iter_mut() {
+        x.mid_reject_logit = if x.slot_flags & S_ACCEPTED != 0 {
+            -1.0
+        } else {
+            1.0
+        };
+    }
+    t.hdr.flags |= F_HAS_MIDPROBE;
+    let rep = report(&t, &hw::builtin("m5u_ink_live").unwrap());
+    assert_eq!(
+        get(&rep, &["cascade_breaker", "m7", "mode"]).str(),
+        Some("probe")
+    );
+    assert_eq!(
+        num(&rep, &["cascade_breaker", "m7", "roc_auc"]),
+        1.0,
+        "every accept scores above every reject"
+    );
+}
+
+#[test]
+fn rank_beyond_the_shortlist_is_not_inside_it() {
+    let t = marked(&[1, 0], |_, x| {
+        if x.slot_flags & S_FIRST_REJECT != 0 {
+            x.draft_rank_of_target = 1000;
+        }
+    });
+    let r = report(&t, &hw::builtin("gb10_ink_0069a").unwrap());
+    // three reached slots: one accepted, then two rejects whose target ranks 1000
+    assert_eq!(num(&r, &["rank_waterfall", "in_u384_pct"]), 100.0 / 3.0);
+    assert_eq!(num(&r, &["rank_waterfall", "gt_u384_pct"]), 200.0 / 3.0);
+    assert_eq!(num(&r, &["rank_waterfall", "rejections", "8", "n"]), 2.0);
+}
+
+#[test]
+fn pretty_printed_json_parses() {
+    let j = json_out::parse("{\n  \"v_ms\": [10, 20,\n    30],\n  \"draft_ms\" : 1.5,\n  \"nested\": {\"k\": [ {\"n\": 1, \"median_ms\": 2.25} ]}\n}\n").unwrap();
+    assert_eq!(
+        (
+            num(&j, &["v_ms", "2"]),
+            num(&j, &["draft_ms"]),
+            num(&j, &["nested", "k", "0", "median_ms"])
+        ),
+        (30.0, 1.5, 2.25)
+    );
+}
+
+#[test]
+fn oversized_round_is_rejected_not_a_panic() {
+    let (r, s) = chain(0, 0, 0, 40);
+    let t = make(vec![r], s, |t| t.hdr.max_k = 4);
+    let packed = io::pack(&t);
+    assert!(matches!(io::parse(&packed), Err(e) if e.contains("k_draft 40 exceeds")));
+}
