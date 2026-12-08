@@ -95,4 +95,4 @@ inputs must only fail. `make bench` profiles a 99,995-slot trace in under 15 ms 
 
 Ranks are exact only where the writer measured them. A miss without a rank or a shortlist flag gets
 no tree price and makes recall a stated lower bound. Sampled-mode views need the drafter's top-k
-tables; teacher-forced capture is needed for the recycle rate.
+tables (up to 128 records per slot); teacher-forced capture is needed for the recycle rate.

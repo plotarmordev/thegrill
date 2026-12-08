@@ -213,6 +213,43 @@ fn wire_layout_round_trips_through_pack() {
     assert!(io::validate(&back).is_empty());
 }
 
+#[test]
+fn wide_topk_traces_validate_and_feed_the_sampled_sweep() {
+    let (round, slots) = chain(0, 0, 1, 1);
+    let mut trace = make(vec![round], slots, |t| {
+        t.hdr.flags |= F_IS_SAMPLED;
+        t.hdr.temp_target = 0.7;
+        t.hdr.top_p_target = 0.95;
+    });
+    for width in [64, 128, 129] {
+        trace.hdr.topk_width = width;
+        let mut records: Vec<_> = (0..width - 1)
+            .map(|i| TopKRec {
+                tok_id: 100 + u32::from(i),
+                target_logp_t1: f32::NEG_INFINITY,
+                draft_logp_t1: f32::NEG_INFINITY,
+            })
+            .collect();
+        // All probability is in the last record, well beyond the old width-20 limit.
+        records.push(TopKRec {
+            tok_id: 7,
+            target_logp_t1: 0.0,
+            draft_logp_t1: 0.0,
+        });
+        trace.topk = Some(Cow::Owned(records));
+        let bytes = io::pack(&trace);
+        let parsed = io::parse(&bytes);
+        if width == 129 {
+            assert!(matches!(parsed, Err(e) if e.contains("topk_width 129 out of range")));
+            continue;
+        }
+        let parsed = parsed.unwrap();
+        assert!(io::validate(&parsed).is_empty());
+        let sweep = sweep_m3::run(&parsed, &all(&parsed), &[], &[]).unwrap();
+        assert_eq!(num(&sweep, &["stock", "block_EL"]), 1.0, "width {width}");
+    }
+}
+
 /// Live-stream bytes: a streaming header, then `[RoundRec][SlotRec x k]` frames.
 fn stream_bytes(t: &Trace) -> Vec<u8> {
     let mut out = io::pack(t)[..HEADER_BYTES].to_vec();

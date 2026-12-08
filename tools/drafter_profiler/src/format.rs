@@ -8,7 +8,8 @@ pub const HEADER_BYTES: usize = 192;
 pub const VERSION: u16 = 1;
 pub const BOM: u32 = 0x0102_0304;
 pub const MAX_K: usize = 32;
-pub const MAX_TOPK: usize = 20;
+/// Widest DPRF v1 top-k table accepted by the reader and the sampled-mode sweep.
+pub const MAX_TOPK: usize = 128;
 pub const CUSTOM_V_LEN: usize = 33;
 
 // Header.flags
