@@ -66,7 +66,7 @@ summary `.json`; the profiler reads `.dprf`.
 | `prompt_copy` | Share of misses whose target (with 0-3 tokens of context) already occurs in the prompt or prefix: the ceiling for copy and online-adaptation fixes |
 | `shift_detector` | Does acceptance fall with generated position; do misses repeat within a prompt more than across prompts (the test-time-training gate) |
 | `cascade_breaker` | What a perfect early-reject probe could save, with the recall needed to save 10% |
-| `m3_sweep` | Sampled mode: draft temperature and top-p sweep, Leviathan acceptance `1 - TVD`, the maximal-coupling block gain |
+| `m3_sweep` | Sampled mode: draft temperature and top-p sweep under existing Block Verification, with paired trials and a separate slot-0 overlap on stored top-k support. No multi-slot GO from teacher-forced replay. |
 | `whatif_hw` | Every counterfactual priced in tok/s on the chosen hardware profile |
 | `vw_flamegraph` | The largest leak buckets: depth x entropy x class pair, in tok/s |
 | `compare` | Paired delta with a prompt-clustered bootstrap CI, 2x2 disagreement, oracle union, and whether the other drafter's top-128 holds this drafter's misses |
@@ -84,7 +84,7 @@ the trace comes from a summary. A view with missing inputs prints `n/a` and why,
 
 ## Checks
 
-`make` runs 25 Rust tests and `tests/cross_lang_parity.py`: the NumPy writer, the Zig writer and
+`make` runs the Rust tests and `tests/cross_lang_parity.py`: the NumPy writer, the Zig writer and
 `pack` must produce identical bytes; the emitter's `.dprf`, `.npz` and `.jsonl.gz` forms must
 round-trip byte for byte; the OPT-Tree DP is compared with brute-force enumeration; Leviathan
 acceptance equals `1 - TVD` whatever the record order; rank, entropy and class counts must sum to

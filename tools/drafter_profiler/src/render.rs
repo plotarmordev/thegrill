@@ -128,7 +128,7 @@ fn banner(out: &mut String, rep: &J) {
         }
     };
     line(out, &format!(
-        "M2 TTT-Spec {}   M3 OT-MaxBlock {}   M7 MidVerify-Shed {}   rules: {}; gain >= {}%; gain >= {}%",
+        "M2 TTT-Spec {}   M3 Proposal Sweep {}   M7 MidVerify-Shed {}   rules: {}; gain >= {}%; gain >= {}%",
         badge(&["shift_detector", "go"]),
         badge(&["m3_sweep", "go"]),
         badge(&["cascade_breaker", "m7", "go"]),
