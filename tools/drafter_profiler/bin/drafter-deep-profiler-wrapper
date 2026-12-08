@@ -1,0 +1,4 @@
+#!/bin/sh
+# Installed outside the source tree by `make install`, which fills in the absolute path of the
+# package it was built from.
+exec "@PKG@/bin/drafter-deep-profiler" "$@"
