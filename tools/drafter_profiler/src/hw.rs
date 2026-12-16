@@ -278,9 +278,28 @@ impl Hw {
     }
 }
 
-/// `pi[d][c]`: chance the target sits at draft rank `c` at depth `d` (index 0 unused).
-/// Returns `E[L]_OPT(B)` for tree budgets `B = 1..=16`, the exact optimum over prefix-closed trees.
-pub fn opt_tree(pi: &[[f64; 17]], max_depth: usize) -> [f64; 16] {
+#[derive(Default)]
+pub struct OptTree {
+    pub el: [f64; 16],
+    pub max_fanout: [usize; 16],
+    // Only the rank-one prefix was observed. An alternative leaf needs no extrapolation.
+    off_path: [bool; 16],
+}
+
+impl OptTree {
+    pub fn status(&self, i: usize, upper: &[f64; 16]) -> &'static str {
+        if self.el[i] != upper[i] {
+            "lower_bound"
+        } else if self.off_path[i] {
+            "independence_upper_bound"
+        } else {
+            "exact"
+        }
+    }
+}
+
+/// Best prefix-closed trees for budgets 1..=16 under the supplied depth-wise rank law.
+pub fn opt_tree(pi: &[[f64; 17]], max_depth: usize) -> OptTree {
     // Best-first: each expanded node keeps one frontier entry, its best unexpanded child. The
     // largest frontier entry is therefore the best node whose parent is already in the tree, and
     // node values do not depend on the rest of the tree, so greedy expansion is optimal. Children
@@ -291,8 +310,9 @@ pub fn opt_tree(pi: &[[f64; 17]], max_depth: usize) -> [f64; 16] {
         depth: usize,
         parent_p: f64,
         child: usize,
+        off_path: bool,
     }
-    let mut out = [0.0; 16];
+    let mut out = OptTree::default();
     if max_depth == 0 {
         return out;
     }
@@ -311,21 +331,29 @@ pub fn opt_tree(pi: &[[f64; 17]], max_depth: usize) -> [f64; 16] {
         depth: 0,
         parent_p: 1.0,
         child: 0,
+        off_path: false,
     }];
-    let mut sum = 0.0;
-    for slot in out.iter_mut() {
+    let (mut sum, mut fanout, mut extrapolated) = (0.0, 0, false);
+    for b in 0..out.el.len() {
         let Some(i) = (0..front.len()).max_by(|&a, &b| front[a].p.total_cmp(&front[b].p)) else {
             break;
         };
         let n = front[i];
         sum += n.p;
-        *slot = sum;
+        if n.p > 0.0 {
+            fanout = fanout.max(n.child + 1);
+            extrapolated |= n.off_path;
+        }
+        out.el[b] = sum;
+        out.max_fanout[b] = fanout;
+        out.off_path[b] = extrapolated;
         let sibling = (n.child < 15).then(|| Nd {
             p: n.parent_p * rank(n.depth, n.child + 1),
             child: n.child + 1,
             ..n
         });
-        let child = (n.depth + 1 < max_depth).then_some(Nd {
+        let child = (n.depth + 1 < max_depth).then(|| Nd {
+            off_path: n.off_path || order[n.depth][n.child] != 1,
             p: n.p * rank(n.depth + 1, 0),
             depth: n.depth + 1,
             parent_p: n.p,
@@ -439,6 +467,7 @@ pub fn pm_row(mode: u8, p: f64, k: usize, d_ms: f64, c: &PmCurves) -> PmRow {
 pub struct Base {
     pub el: f64,
     pub v_ms: f64,
+    pub v_dyn: f64,
     pub draft_ms: f64,
     pub absorb_ms: f64,
     pub toks: f64,
@@ -452,29 +481,23 @@ impl Base {
     }
 }
 
-/// Mean verify cost when every round pays only for `2 + k_accepted` rows (oracle FineLanding).
-pub fn v_dyn(t: &Trace, sel: &[u32], hw: &Hw) -> f64 {
-    sel.iter()
-        .map(|&i| {
-            let r = t.rounds[i as usize];
-            hw.v((r.k_accepted as f64 + 2.0).min(1.0 + r.k_draft as f64))
-        })
-        .sum::<f64>()
-        / sel.len().max(1) as f64
-}
-
 /// Baseline from the hardware curve, or from the rounds' own `verify_us` / `draft_us` when every
 /// round measured them.
 pub fn base(t: &Trace, sel: &[u32], hw: &Hw) -> Base {
     let (mut v, mut d, mut measured) = (0.0, 0.0, 0u64);
+    let mut saved = 0.0;
     for &i in sel {
         let r = t.rounds[i as usize];
+        let full = hw.v(1.0 + r.k_draft as f64);
+        if r.k_accepted + 1 < r.k_draft {
+            saved += full - hw.v(2.0 + r.k_accepted as f64);
+        }
         if r.verify_us > 0 {
             measured += 1;
             v += r.verify_us as f64 / 1000.0;
             d += r.draft_us as f64 / 1000.0;
         } else {
-            v += hw.v(1.0 + r.k_draft as f64);
+            v += full;
         }
     }
     let n = sel.len().max(1) as f64;
@@ -489,6 +512,8 @@ pub fn base(t: &Trace, sel: &[u32], hw: &Hw) -> Base {
     Base {
         el,
         v_ms,
+        // Apply paired curve deltas, never a curve median against a measured mean.
+        v_dyn: v_ms - saved / n,
         draft_ms,
         absorb_ms: hw.absorb_ms,
         toks: tps(el, v_ms, draft_ms, hw.absorb_ms),
@@ -496,12 +521,13 @@ pub fn base(t: &Trace, sel: &[u32], hw: &Hw) -> Base {
     }
 }
 
+pub type TreeBounds = Result<(OptTree, [f64; 16]), &'static str>;
+
 /// Inputs from the other passes into the waterfall.
 pub struct Extra {
-    /// `E[L]_OPT(B)` for B = 1..=16.
-    pub opt: Option<[f64; 16]>,
-    /// Whether `opt` is exact; otherwise it is the lower bound of a rank range.
-    pub opt_exact: bool,
+    pub opt: TreeBounds,
+    pub k_min: u16,
+    pub k_max: u16,
     /// Best sampled block `E[L]` from the M3 sweep.
     pub m3_el: Option<f64>,
     /// Accepted drafts per round recovered by fixing the top-1 and top-3 leak buckets.
@@ -511,13 +537,12 @@ pub struct Extra {
 /// Counterfactual tok/s waterfall. Every row is priced against the same baseline.
 pub fn waterfall(t: &Trace, sel: &[u32], hw: &Hw, b: &Base, x: &Extra) -> J {
     let n = sel.len().max(1) as f64;
-    let (mut ka, mut vmax) = ([0u64; MAX_K + 1], 0u16);
+    let mut ka = [0u64; MAX_K + 1];
     for &i in sel {
         let r = t.rounds[i as usize];
         ka[r.k_accepted as usize] += 1;
-        vmax = vmax.max(r.k_draft);
     }
-    let (v_dyn, c_probe) = (v_dyn(t, sel, hw), hw.c_probe);
+    let (v_dyn, c_probe) = (b.v_dyn, hw.c_probe);
     let shed = b.v_ms + (1.0 - hw.f_pre) * (v_dyn - b.v_ms) + c_probe;
     let mut rows: Vec<J> = Vec::new();
     // Every row says what it is. `measured` comes straight from the trace; `exact` is computable
@@ -543,7 +568,7 @@ pub fn waterfall(t: &Trace, sel: &[u32], hw: &Hw, b: &Base, x: &Extra) -> J {
     };
     add("1_baseline", "measured", b.el, b.v_ms, b.draft_ms, vec![]);
     let mut k_best = (0u16, 0.0, 0.0);
-    for k in 1..=vmax as usize {
+    for k in 1..=x.k_max as usize {
         let el: f64 = ka
             .iter()
             .enumerate()
@@ -558,7 +583,11 @@ pub fn waterfall(t: &Trace, sel: &[u32], hw: &Hw, b: &Base, x: &Extra) -> J {
     if k_best.0 > 0 {
         add(
             "2_static_k_star",
-            if summary { "lower_bound" } else { "exact" },
+            if summary || k_best.0 > x.k_min {
+                "lower_bound"
+            } else {
+                "exact"
+            },
             k_best.1,
             hw.v(k_best.0 as f64 + 1.0),
             b.draft_ms,
@@ -573,26 +602,30 @@ pub fn waterfall(t: &Trace, sel: &[u32], hw: &Hw, b: &Base, x: &Extra) -> J {
         b.draft_ms,
         vec![],
     );
-    if let Some(opt) = x.opt {
-        let (mut bi, mut bt) = (0usize, 0.0);
-        for (i, &el) in opt.iter().enumerate() {
-            let toks = b.price(el, hw.v(i as f64 + 2.0), b.draft_ms);
-            if toks > bt {
-                bi = i + 1;
-                bt = toks;
-            }
-        }
-        if bi > 0 {
+    let tree_status = match &x.opt {
+        Err(status) => *status,
+        Ok((opt, upper)) => {
+            let price = |i: usize| b.price(opt.el[i], hw.v(i as f64 + 2.0), b.draft_ms);
+            let i = (0..opt.el.len())
+                .max_by(|&i, &j| price(i).total_cmp(&price(j)).then(j.cmp(&i)))
+                .unwrap();
+            let status = opt.status(i, upper);
+            let fanout = opt.max_fanout[i];
             add(
                 "4_opt_tree",
-                if x.opt_exact { "exact" } else { "lower_bound" },
-                opt[bi - 1],
-                hw.v(bi as f64 + 1.0),
+                status,
+                opt.el[i],
+                hw.v(i as f64 + 2.0),
                 b.draft_ms,
-                vec![("nodes", J::U(bi as u64))],
+                vec![
+                    ("nodes", J::U(i as u64 + 1)),
+                    ("is_chain", J::B(fanout == 1)),
+                    ("max_fanout", J::U(fanout as u64)),
+                ],
             );
+            status
         }
-    }
+    };
     add(
         "5_midverify_shed_oracle",
         if summary { "upper_bound" } else { "oracle" },
@@ -665,6 +698,7 @@ pub fn waterfall(t: &Trace, sel: &[u32], hw: &Hw, b: &Base, x: &Extra) -> J {
                 ),
             ]),
         ),
+        ("opt_tree_status", J::s(tree_status)),
         ("rows", J::A(rows)),
         ("best", best),
     ])

@@ -59,7 +59,7 @@ summary `.json`; the profiler reads `.dprf`.
 | View | Question |
 |---|---|
 | `rank_waterfall` | Where does the rejected token sit in the drafter's ranking (rank 2, 3-4, 5-8, ... beyond the shortlist)? R@k overall, at slot 0, in the body |
-| `opt_tree` | Exact `E[L]` of the best 1..16-node verification tree from the measured ranks, against the chain |
+| `opt_tree` | Best 1..16-node trees under the fixed-length rank model, with chain and fanout diagnostics |
 | `entropy_buckets` | Miss share and acceptance per entropy bucket, by target entropy or the drafter's when the target's is absent |
 | `survival` | `P(accept_k \| accept_1..k-1)` per slot, and how many drafted rows each rejection throws away |
 | `token_classes` | Which token classes miss (word starts, subwords, punctuation, whitespace, code) |
@@ -77,10 +77,22 @@ from what the trace measures), `oracle` (needs a predictor that is right in ever
 `limit` (a cost removed), or `lower_bound` / `upper_bound` when a rank is only known as a range or
 the trace comes from a summary. A view with missing inputs prints `n/a` and why, never a number.
 
+A varying or zero draft length selects which prefixes survive. `invalid_dynamic_k` excludes the
+tree from `whatif`; static lengths exceeding the shortest draft give lower bounds. On fixed-length
+traces, a child of an alternative prefix uses unobserved conditionals (`independence_upper_bound`,
+an optimistic model, not a guaranteed bound). Check each budget's status, `is_chain` and `max_fanout`.
+Leak values count each first reject once, plus the mean tail conditional on accepting its slot.
+They are counterfactuals, not measured training gains.
+
 ## Hardware profiles
 
 `gb10_ink_0069a`, `gb10_ink_brief`, `m5u_ink_live`, `m5u_ink_opt`, `gb10_q4_p678`, `m5u_q4`, plus
 `--curve` for anything else. `selftest` checks the built-in curves against `pricing_model.py`.
+
+Collect counters with `ncu --cache-control all`. Never subtract byte floors from
+`ncu --set full --cache-control none`: replay can warm L2 between passes and mix warm counters
+with cold timings. Measure live durations separately with hook-free
+`nsys profile --cuda-graph-trace=node`, matching the decode kernels and row widths in use.
 
 ## Checks
 

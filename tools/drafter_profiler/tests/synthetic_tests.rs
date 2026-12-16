@@ -420,7 +420,7 @@ fn geometric_chain_is_exact() {
         );
         assert!((s.tail[j] - tail).abs() < 1e-12, "tail {j}");
         assert!(
-            (s.w[j] - 0.5f64.powi(j as i32) * (1.0 + tail)).abs() < 1e-12,
+            (s.w[j] - hw::geom_e(0.5, 3 - j) - 1.0).abs() < 1e-12,
             "weight {j}"
         );
     }
@@ -560,7 +560,7 @@ fn opt_tree_matches_brute_force() {
                     pi[d][r + 1] = x / tot;
                 }
             }
-            let (got, want) = (hw::opt_tree(&pi, depth), brute(&pi, depth, ranks));
+            let (got, want) = (hw::opt_tree(&pi, depth).el, brute(&pi, depth, ranks));
             for b in 0..16 {
                 assert!(
                     (got[b] - want[b]).abs() < 1e-12,
@@ -578,7 +578,7 @@ fn opt_tree_matches_brute_force() {
     for d in chain.iter_mut() {
         d[2..].fill(0.0);
     }
-    let el = hw::opt_tree(&chain, 4);
+    let el = hw::opt_tree(&chain, 4).el;
     assert!((el[3] - 0.9375).abs() < 1e-12 && (el[15] - 0.9375).abs() < 1e-12);
 }
 
@@ -772,6 +772,115 @@ fn auc_is_exact_with_ties_and_linear_above_50k() {
         .map(|i| (if i % 3 == 0 { 10.0 } else { -10.0 }, i % 3 == 0))
         .collect();
     assert_eq!(passes::auc(&probe), Some(1.0), "a perfect probe scores 1.0");
+}
+
+#[test]
+fn adaptive_drafts_do_not_price_a_survivor_only_chain() {
+    let hw = hw::builtin("gb10_ink_0069a").unwrap();
+    let (mut rounds, mut slots) = (Vec::new(), Vec::new());
+    for (k, ka) in [(0, 0), (1, 0), (4, 4), (4, 1)] {
+        let (mut r, s) = chain(rounds.len(), 0, ka, k);
+        r.slot_offset = slots.len() as u32;
+        r.verify_us = 40_000;
+        rounds.push(r);
+        slots.extend(s);
+    }
+    let t = make(rounds, slots, |_| {});
+    for sel in [&[0, 1, 2, 3][..], &[1, 2, 3], &[0]] {
+        let r = passes::report(&t, sel, &hw, &["optree".into(), "whatif".into()], 0);
+        assert_eq!(
+            get(&r, &["opt_tree", "status"]).str(),
+            Some("invalid_dynamic_k")
+        );
+        assert_eq!(
+            get(&r, &["whatif_hw", "opt_tree_status"]).str(),
+            Some("invalid_dynamic_k")
+        );
+        assert!(matches!(step_row(&r, "4_opt_tree"), J::N));
+    }
+    let r = report(&t, &hw);
+    assert_eq!(num(&r, &["opt_tree", "chain_EL"]), 1.25);
+    assert_eq!(
+        step_row(&r, "2_static_k_star")
+            .get("status")
+            .and_then(J::str),
+        Some("lower_bound")
+    );
+    let saved = (hw.v(5.0) - hw.v(3.0)) / 4.0;
+    let verify = |step| num(step_row(&r, step), &["verify_ms"]);
+    assert!((verify("3_oracle_dynamic_k") - (40.0 - saved)).abs() < 1e-9);
+    assert!(
+        (verify("5_midverify_shed_oracle") - (40.0 - (1.0 - hw.f_pre) * saved + hw.c_probe)).abs()
+            < 1e-9
+    );
+}
+
+#[test]
+fn fixed_seven_chain_keeps_exact_two_node_price() {
+    // Reconstruct the 352-round survival histogram; spread misses over low-probability ranks.
+    let (mut rounds, mut slots) = (Vec::new(), Vec::new());
+    for (ka, count) in [129, 97, 52, 38, 16, 9, 2, 9].into_iter().enumerate() {
+        for i in 0..count {
+            let (r, mut s) = chain(rounds.len(), 0, ka, 7);
+            if ka < 7 {
+                s[ka].draft_rank_of_target = 2 + i % 15;
+            }
+            rounds.push(r);
+            slots.extend(s);
+        }
+    }
+    let t = make(rounds, slots, |_| {});
+    let r = report(&t, &hw::builtin("gb10_ink_0069a").unwrap());
+    for step in ["2_static_k_star", "4_opt_tree"] {
+        let row = step_row(&r, step);
+        assert_eq!(get(row, &["status"]).str(), Some("exact"));
+        assert!((num(row, &["toks_dec"]) - 66.540).abs() < 0.0005);
+    }
+    let row = step_row(&r, "4_opt_tree");
+    assert_eq!(num(row, &["nodes"]), 2.0);
+    assert_eq!(num(row, &["max_fanout"]), 1.0);
+    assert!(matches!(get(row, &["is_chain"]), J::B(true)));
+}
+
+#[test]
+fn first_reject_value_counts_reach_once() {
+    // Synthetic chains from the depth histogram: reached and accepted, not trace contents.
+    let counts = [
+        (13185, 9042),
+        (5844, 4147),
+        (1952, 1441),
+        (550, 445),
+        (242, 176),
+        (79, 65),
+        (27, 25),
+        (5, 5),
+        (4, 2),
+        (2, 1),
+        (0, 0),
+    ];
+    let (mut rounds, mut slots) = (Vec::new(), Vec::new());
+    let mut prev = 14241;
+    for (j, (reached, accepted)) in counts.into_iter().enumerate() {
+        for i in accepted..prev {
+            let (mut r, mut s) = chain(rounds.len(), 0, j, j + usize::from(i < reached));
+            r.slot_offset = slots.len() as u32;
+            if i < reached {
+                s[j].entropy_draft = 1.5;
+            }
+            rounds.push(r);
+            slots.extend(s);
+        }
+        prev = accepted;
+    }
+    let t = make(rounds, slots, |_| {});
+    let hw = hw::builtin("gb10_ink_0069a").unwrap();
+    let r = passes::report(&t, &all(&t), &hw, &["vwrf".into()], 0);
+    let share = |i| num(&r, &["vw_flamegraph", "by_depth", i, "share_pct"]);
+    assert!((num(&r, &["vw_flamegraph", "d_EL_total"]) - 0.750).abs() < 0.001);
+    assert!((share("0") - 65.9).abs() < 0.05);
+    assert!((share("1") - 24.2).abs() < 0.05);
+    // Adding the displayed shares gives 90.1%; aggregate before rounding.
+    assert!((share("0") + share("1") - 90.017487).abs() < 1e-6);
 }
 
 #[test]
@@ -1107,7 +1216,10 @@ fn tree_bounds_bracket_ranks_known_only_roughly() {
         report(&blind, &hw),
     );
     let el = |r: &J, key: &str, b: usize| num(r, &["opt_tree", key, &b.to_string()]);
-    assert_eq!(get(&rx, &["opt_tree", "status"]).str(), Some("exact"));
+    assert_eq!(
+        get(&rx, &["opt_tree", "status"]).str(),
+        Some("independence_upper_bound")
+    );
     assert_eq!(get(&rf, &["opt_tree", "status"]).str(), Some("lower_bound"));
     assert_eq!(
         get(&rf, &["opt_tree", "rank_bounded_slots"]).num(),
@@ -1134,7 +1246,7 @@ fn tree_bounds_bracket_ranks_known_only_roughly() {
         Some("lower_bound")
     );
     assert_eq!(
-        step_row(&rx, "4_opt_tree").get("status").and_then(J::str),
+        get(&rx, &["opt_tree", "rows", "0", "status"]).str(),
         Some("exact")
     );
     // no rank and no shortlist status on any miss: nothing is priced and recall is a stated lower bound

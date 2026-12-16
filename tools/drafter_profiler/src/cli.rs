@@ -474,7 +474,8 @@ sectioned      Header | RoundRec[] | SlotRec[] | TopKRec[] | PromptSpan[] | u32[
 streaming      Header | [RoundRec | SlotRec x k_draft | TopKRec x k_draft x topk_width]*
 hw_profile_id  0 custom 1 gb10_ink_0069a 2 gb10_ink_brief 3 m5u_ink_live 4 m5u_ink_opt
                5 gb10_q4_p678 6 m5u_q4
-whatif status  measured exact lower_bound upper_bound oracle if_fixed simulated limit";
+whatif status  measured exact lower_bound upper_bound oracle if_fixed simulated limit
+opt_tree       invalid_dynamic_k missing_ranks independence_upper_bound exact lower_bound";
 
 fn checks() -> Vec<(&'static str, Result<(), String>)> {
     let pricing = || {
@@ -511,14 +512,14 @@ fn checks() -> Vec<(&'static str, Result<(), String>)> {
         let pow = |j: usize| 0.6f64.powi(j as i32);
         let ge: f64 = (1..=7).map(pow).sum();
         let w = (0..7)
-            .map(|j| (s.w[j] - pow(j) * (1.0 + s.tail[j])).abs())
+            .map(|j| (s.w[j] * s.acc[j] - (j + 1..=7).map(pow).sum::<f64>()).abs())
             .fold(0.0, f64::max);
         // with no mass on alternative ranks the best tree of every budget is the chain itself
         let mut chain_pi = pi;
         for d in chain_pi.iter_mut() {
             d[2..].fill(0.0);
         }
-        let opt = hw::opt_tree(&chain_pi, 7);
+        let opt = hw::opt_tree(&chain_pi, 7).el;
         let dev = (s.el - ge).abs().max(w).max((opt[6] - ge).abs());
         (dev < 0.01)
             .then_some(())
@@ -529,7 +530,7 @@ fn checks() -> Vec<(&'static str, Result<(), String>)> {
         pi[0][1..=2].copy_from_slice(&[0.6, 0.4]);
         pi[1][1..=2].copy_from_slice(&[0.6, 0.4]);
         pi[2][1..=2].copy_from_slice(&[0.6, 0.4]);
-        let got = hw::opt_tree(&pi, 3);
+        let got = hw::opt_tree(&pi, 3).el;
         let want = [0.6, 1.0, 1.36, 1.6, 1.84, 2.056];
         (got[..6].iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-9))
             .then_some(())

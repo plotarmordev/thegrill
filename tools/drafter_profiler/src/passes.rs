@@ -199,8 +199,8 @@ pub fn parallel<T: Send>(
 }
 
 /// Per-depth survival. `acc[j]` is the chance a round accepts slot `j`, `alpha[j]` the chance it
-/// accepts once reached, `tail[j]` the accepted drafts still expected after it, and `w[j]` what a
-/// round that reaches `j` commits: itself when accepted, else `1 + tail` when it is the first reject.
+/// accepts once reached, `tail[j]` the unconditional accepted tail, and `w[j]` the value of
+/// repairing a first reject, including the tail conditional on accepting that slot.
 #[derive(Clone)]
 pub struct Surv {
     pub depth: [f64; MAX_K],
@@ -217,6 +217,8 @@ pub struct Acc {
     pub rounds: u64,
     pub k_acc: u64,
     pub k_draft: u64,
+    pub k_min: u16,
+    pub k_max: u16,
     pub full: u64,
     pub depth: [u64; MAX_K],
     pub acc: [u64; MAX_K],
@@ -265,6 +267,8 @@ impl Acc {
             rounds: 0,
             k_acc: 0,
             k_draft: 0,
+            k_min: u16::MAX,
+            k_max: 0,
             full: 0,
             depth: [0; MAX_K],
             acc: [0; MAX_K],
@@ -323,6 +327,8 @@ impl Acc {
         self.rounds += o.rounds;
         self.k_acc += o.k_acc;
         self.k_draft += o.k_draft;
+        self.k_min = self.k_min.min(o.k_min);
+        self.k_max = self.k_max.max(o.k_max);
         self.full += o.full;
         self.rec_n += o.rec_n;
         self.rec_ok += o.rec_ok;
@@ -423,6 +429,8 @@ fn scan_part(t: &Trace, part: &[u32]) -> Acc {
         a.rounds += 1;
         a.k_acc += ka as u64;
         a.k_draft += k as u64;
+        a.k_min = a.k_min.min(r.k_draft);
+        a.k_max = a.k_max.max(r.k_draft);
         a.full += u64::from(k > 0 && ka == k);
         let body = gen_pos(&r).is_some_and(|g| (48..256).contains(&g));
         let s = t.slots_of(&r);
@@ -556,7 +564,12 @@ pub fn survival(a: &Acc) -> Surv {
     let mut tail = 0.0;
     for j in (0..MAX_K).rev() {
         s.tail[j] = tail;
-        s.w[j] = s.depth[j] * (1.0 + tail);
+        // First-reject counts already include the probability of reaching j.
+        s.w[j] = if s.acc[j] > 0.0 {
+            1.0 + tail / s.acc[j]
+        } else {
+            1.0
+        };
         tail += s.acc[j];
     }
     s
@@ -721,34 +734,44 @@ pub fn rank_pi(a: &Acc, floor: usize) -> [[f64; 17]; MAX_K] {
     pi
 }
 
-/// `E[L]_OPT(B)` for B = 1..=16 as `(lower, upper)`, or None when the rejects carry neither a
-/// rank nor a shortlist status. The bounds differ while some target's rank is only known as at
-/// or beyond `rank_floor + 1`: the lower bound leaves it unrecoverable, the upper puts it there.
-fn tree_bounds(a: &Acc) -> Option<([f64; 16], [f64; 16])> {
+/// The lower bound omits ranks known only to exceed `rank_floor`; the upper puts them just above it.
+fn tree_bounds(a: &Acc) -> hw::TreeBounds {
+    // Deeper slots on adaptive traces are selected for easy prefixes, not missing at random.
+    if a.k_min == 0 || a.k_min != a.k_max {
+        return Err("invalid_dynamic_k");
+    }
     if a.flagless.iter().sum::<u64>() > 0 && a.short[3] == 0 {
-        return None;
+        return Err("missing_ranks");
     }
     let depth = a.depth.iter().rposition(|d| *d > 0).map_or(0, |j| j + 1);
     let lower = hw::opt_tree(&rank_pi(a, 16), depth);
     let upper = if a.beyond.iter().any(|&n| n > 0) {
-        hw::opt_tree(&rank_pi(a, a.rank_floor as usize), depth)
+        hw::opt_tree(&rank_pi(a, a.rank_floor as usize), depth).el
     } else {
-        lower
+        lower.el
     };
-    Some((lower, upper))
+    Ok((lower, upper))
 }
 
-fn opt_tree_view(a: &Acc, b: &Base, hw: &Hw, tree: Option<([f64; 16], [f64; 16])>) -> J {
-    let chain: f64 = (0..MAX_K)
-        .map(|j| a.acc[j] as f64 / a.rounds.max(1) as f64)
-        .sum();
-    let Some((lower, upper)) = tree else {
-        let unknown: u64 = a.flagless.iter().sum();
-        return J::o(vec![
-            ("chain_EL", J::f(chain)),
-            ("note", J::s(format!("{unknown} rejects carry neither a rank nor a shortlist status, so no tree gain can be priced"))),
-        ]);
+fn opt_tree_view(a: &Acc, b: &Base, hw: &Hw, tree: &hw::TreeBounds) -> J {
+    let chain = b.el;
+    let (opt, upper) = match tree {
+        Ok(bounds) => bounds,
+        Err(status) => {
+            let note = if *status == "invalid_dynamic_k" {
+                "Tree pricing requires a fixed positive draft length.".to_string()
+            } else {
+                let unknown: u64 = a.flagless.iter().sum();
+                format!("{unknown} rejects carry neither a rank nor a shortlist status, so no tree gain can be priced")
+            };
+            return J::o(vec![
+                ("chain_EL", J::f(chain)),
+                ("status", J::s(*status)),
+                ("note", J::s(note)),
+            ]);
+        }
     };
+    let lower = &opt.el;
     let array = |el: &[f64; 16]| J::A(el.iter().map(|x| J::f(*x)).collect());
     let known16: u64 = a.pi.iter().map(|r| r[1..=16].iter().sum::<u64>()).sum();
     J::o(vec![
@@ -760,20 +783,20 @@ fn opt_tree_view(a: &Acc, b: &Base, hw: &Hw, tree: Option<([f64; 16], [f64; 16])
         ("chain_EL", J::f(chain)),
         (
             "EL_by_budget",
-            if lower == upper { array(&lower) } else { J::N },
+            if lower == upper { array(lower) } else { J::N },
         ),
         (
             "EL_lower_by_budget",
-            if lower == upper { J::N } else { array(&lower) },
+            if lower == upper { J::N } else { array(lower) },
         ),
         (
             "EL_upper_by_budget",
-            if lower == upper { J::N } else { array(&upper) },
+            if lower == upper { J::N } else { array(upper) },
         ),
         (
             "status",
             J::s(if lower == upper {
-                "exact"
+                opt.status(lower.len() - 1, upper)
             } else {
                 "lower_bound"
             }),
@@ -789,6 +812,9 @@ fn opt_tree_view(a: &Acc, b: &Base, hw: &Hw, tree: Option<([f64; 16], [f64; 16])
                         let toks = b.price(*x, hw.v(i as f64 + 2.0), b.draft_ms);
                         J::o(vec![
                             ("nodes", J::U(i as u64 + 1)),
+                            ("status", J::s(opt.status(i, upper))),
+                            ("is_chain", J::B(opt.max_fanout[i] == 1)),
+                            ("max_fanout", J::U(opt.max_fanout[i] as u64)),
                             ("EL", J::f(*x)),
                             ("toks_dec", J::f(toks)),
                             ("gain_pct", J::f(100.0 * (toks / b.toks - 1.0))),
@@ -1118,15 +1144,18 @@ fn frontier(t: &Trace, sel: &[u32], hw: &Hw, b: &Base) -> J {
                     l as f64
                 }
             };
-            v += hw.f_pre * full + (1.0 - hw.f_pre) * j.map_or(full, |j| j as f64 + 2.0);
+            if let Some(j) = j {
+                v += (1.0 - hw.f_pre) * (full - hw.v(j as f64 + 2.0));
+            }
         }
-        let toks = b.price(el / n, v / n + hw.c_probe, b.draft_ms);
+        let verify = b.v_ms - v / n + hw.c_probe;
+        let toks = b.price(el / n, verify, b.draft_ms);
         rows.push(J::o(vec![
             ("theta", J::f(th as f64)),
             ("recall_pct", J::pct(caught, rejecting)),
             ("false_cut_pct", J::pct(false_cut, n as u64)),
             ("EL", J::f(el / n)),
-            ("verify_ms", J::f(v / n + hw.c_probe)),
+            ("verify_ms", J::f(verify)),
             ("toks_dec", J::f(toks)),
             ("gain_pct", J::f(100.0 * (toks / b.toks - 1.0))),
         ]));
@@ -1335,14 +1364,15 @@ pub fn report(t: &Trace, sel: &[u32], hw: &Hw, views: &[String], boots: usize) -
         survival(&a),
         hw::base(t, sel, hw),
     );
-    let vd = hw::v_dyn(t, sel, hw);
+    let vd = b.v_dyn;
     let on = |v: &str| views.is_empty() || views.iter().any(|x| x == "all" || x == v);
     let tree = tree_bounds(&a);
     let (vw, leak) = vwrf(&a, &s, &b);
     let m3 = sweep_m3::run(t, sel, &a.gum, &a.negent);
     let extra = Extra {
-        opt: tree.map(|x| x.0),
-        opt_exact: tree.is_some_and(|x| x.0 == x.1),
+        opt: tree,
+        k_min: a.k_min,
+        k_max: a.k_max,
         m3_el: m3
             .as_ref()
             .and_then(|m| m.get("best"))
@@ -1379,7 +1409,7 @@ pub fn report(t: &Trace, sel: &[u32], hw: &Hw, views: &[String], boots: usize) -
         ),
         (
             "opt_tree",
-            opt(on("optree"), || opt_tree_view(&a, &b, hw, tree)),
+            opt(on("optree"), || opt_tree_view(&a, &b, hw, &extra.opt)),
         ),
         (
             "entropy_buckets",
