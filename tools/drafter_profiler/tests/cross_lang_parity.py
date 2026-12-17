@@ -80,6 +80,20 @@ def emitter(d: Path) -> None:
     np.savez(d / "bare.npz", **{k: v for (k, v) in flat.items() if k != "prompt_ids"})
     convert(str(d / "bare.npz"), str(d / "bare.dprf"))
     assert json.loads(run("validate", str(d / "bare.dprf"), "--json"))["valid"], "NPZ without prompt_ids"
+    # flat slot arrays (n * k,) and flat top-k tables (n * k, width) fold back into the same rounds
+    np.savez(d / "fold.npz", prompt_id=flat["prompt_id"], anchor_pos=flat["anchor_pos"], prompt_len=flat["prompt_len"], target_tok=flat["target_tok"].ravel(), draft_tok=flat["draft_tok"].ravel(), topk_ids=flat["topk_ids"].reshape(-1, 8))
+    convert(str(d / "fold.npz"), str(d / "fold.dprf"))
+    assert (d / "fold.dprf").read_bytes() == (d / "bare.dprf").read_bytes(), "flat slot arrays must fold back into rounds"
+    # a measured rank on an accepted slot survives emission and every file form
+    em = TraceEmitter(str(d / "rank.dprf"), model_id="inkling-2-mini", drafter_id="emitter-check")
+    em.round(prompt_id=0, anchor_pos=1, target_tok=[7, 8], draft_tok=[7, 9], draft_rank_of_target=[4, 2], target_rank_of_draft=[4, 9])
+    em.close()
+    raw = (d / "rank.dprf").read_bytes()
+    assert read_dprf(str(d / "rank.dprf"))["slots"]["draft_rank_of_target"].tolist() == [4, 2], "a measured rank must be emitted"
+    for form in ("npz", "jsonl.gz"):
+        convert(str(d / "rank.dprf"), str(d / f"rank.{form}"))
+        convert(str(d / f"rank.{form}"), str(d / f"rank_back.{form}.dprf"))
+        assert (d / f"rank_back.{form}.dprf").read_bytes() == raw, f"{form} round trip lost the measured rank"
     # a trace that carries its own V curve keeps it through every form
     em = TraceEmitter(str(d / "curve.dprf"), model_id="inkling-2-mini", drafter_id="emitter-check", hw_profile_id=0, custom_v=[1.5] + [3.0 + 0.4 * r for r in range(1, 33)])
     em.round(prompt_id=0, anchor_pos=1, target_tok=[7, 7], draft_tok=[7, 8])

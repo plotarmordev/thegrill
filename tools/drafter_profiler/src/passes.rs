@@ -187,7 +187,7 @@ pub fn parallel<T: Send>(
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..threads)
             .map(|k| {
-                let (a, b) = (k * shard, ((k + 1) * shard).min(n));
+                let (a, b) = ((k * shard).min(n), ((k + 1) * shard).min(n));
                 s.spawn(move || f(a, b))
             })
             .collect();
@@ -1119,6 +1119,8 @@ fn frontier(t: &Trace, sel: &[u32], hw: &Hw, b: &Base) -> J {
                 .map(|x| x.mid_reject_logit),
         );
     }
+    // Each threshold is a quantile of the scores, so the frontier rises from lenient to strict.
+    sc.sort_by(f32::total_cmp);
     let (n, mut rows) = (sel.len().max(1) as f64, Vec::new());
     for q in 0..24 {
         let th = sc[q * sc.len() / 24];
@@ -1376,7 +1378,7 @@ pub fn report(t: &Trace, sel: &[u32], hw: &Hw, views: &[String], boots: usize) -
         m3_el: m3
             .as_ref()
             .and_then(|m| m.get("best"))
-            .and_then(|x| x.get("block_EL"))
+            .and_then(|x| x.get("EL"))
             .and_then(J::num),
         leak,
     };

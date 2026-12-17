@@ -75,7 +75,9 @@ def _round_rec(target_tok, draft_tok, opt: dict) -> tuple[dict, np.ndarray, np.n
         s[name] = _column(opt.get(name), k, "<f4", np.nan)
     for name in ("target_rank_of_draft", "tok_class_pair", "draft_rank_of_target"):
         s[name] = _column(opt.get(name), k, SLOT_DT.fields[name][0].str, 0)
-    s["draft_rank_of_target"] = np.where(accepted & (draft == target), 1, s["draft_rank_of_target"]).astype("<u4")
+    # an accepted proposal is rank 1 unless the harness measured where the sampled target ranked
+    unranked = accepted & (draft == target) & (s["draft_rank_of_target"] == 0)
+    s["draft_rank_of_target"] = np.where(unranked, 1, s["draft_rank_of_target"]).astype("<u4")
     (s["draft_tok"], s["target_tok"]) = (draft, target)
     (s["parent_slot"], s["slot_idx"], s["slot_flags"]) = (parent, j.astype("<u2"), flags)
     tk = None
@@ -203,13 +205,24 @@ def _load(src: Path) -> tuple:
         if "header" in z:
             return z["rounds"], z["slots"], z["topk"] if "topk" in z else None, z["spans"] if "spans" in z else None, z["prompt_toks"] if "prompt_toks" in z else None, json.loads(str(z["header"]))
         skip = ("prompt_id", "anchor_pos", "target_tok", "draft_tok", "prompt_ids")
+        # slot fields may arrive flat as (n * k,) and top-k tables as (n * k, width): both fold back
+        # into one row per round, the shape every array is indexed with below
+        (n, topk) = (len(z["prompt_id"]), tuple(name for (name, _) in TOPK_KEYS))
+        k = z["target_tok"].size // max(n, 1)
+
+        def folded(name: str, a: np.ndarray) -> np.ndarray:
+            if name not in ROUND_KEYS and name != "prompt_ids" and a.shape[0] != n:
+                return a.reshape(n, k, *a.shape[1:])
+            return a.reshape(n, k, -1) if name in topk and a.ndim == 2 else a
+
+        z = {name: folded(name, z[name]) for name in z.files}
         rows = sorted(set(int(x) for x in z["prompt_id"]))
         if "prompt_ids" in z:
             assert len(z["prompt_ids"]) == len(rows), "one prompt_ids row per distinct prompt_id, in sorted order"
         prompts = [(pid, z["prompt_ids"][r].tolist(), len(z["prompt_ids"][r])) for (r, pid) in enumerate(rows)] if "prompt_ids" in z else []
         rounds = [
-            {"prompt_id": int(z["prompt_id"][i]), "anchor_pos": int(z["anchor_pos"][i]), "target_tok": z["target_tok"][i], "draft_tok": z["draft_tok"][i], **{name: z[name][i] for name in z.files if name not in skip}}
-            for i in range(len(z["target_tok"]))
+            {"prompt_id": int(z["prompt_id"][i]), "anchor_pos": int(z["anchor_pos"][i]), "target_tok": z["target_tok"][i], "draft_tok": z["draft_tok"][i], **{name: z[name][i] for name in z if name not in skip}}
+            for i in range(n)
         ]
         return _from_objects(None, prompts, rounds)
     with (gzip.open if src.name.endswith(".gz") else open)(src, "rt") as f:

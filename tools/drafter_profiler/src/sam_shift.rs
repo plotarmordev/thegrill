@@ -418,6 +418,10 @@ pub fn shift(t: &Trace, sel: &[u32], boots: usize) -> J {
                 sham += u64::from(member.get(mkey((pi + 1) % p, x.target_tok)).is_some());
                 twice += u64::from(rejected.get(y).is_some());
                 rejected.insert(y, 1);
+                // without sequences every judged target joins the prompt's earlier occurrences
+                if !has_seq {
+                    seen.insert(y, 1);
+                }
             }
             i += 1;
         }

@@ -185,11 +185,9 @@ pub fn run(a: &Trace, b: &Trace, hw: &Hw, boots: usize, allow_partial: bool) -> 
             J::N
         }
     };
-    let (all_a, all_b): (Vec<u32>, Vec<u32>) = (
-        (0..a.rounds.len() as u32).collect(),
-        (0..b.rounds.len() as u32).collect(),
-    );
-    let (ba, bb) = (hw::base(a, &all_a, hw), hw::base(b, &all_b, hw));
+    // Both throughputs price the joined rounds, like the paired deltas they sit beside.
+    let (ra, rb): (Vec<u32>, Vec<u32>) = rpairs.iter().copied().unzip();
+    let (ba, bb) = (hw::base(a, &ra, hw), hw::base(b, &rb, hw));
     // Joined slots that lie on both drafters' accepted paths.
     let both: Vec<(u32, u32, u32, u32, usize)> = pairs
         .iter()

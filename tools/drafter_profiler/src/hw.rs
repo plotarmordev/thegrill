@@ -135,7 +135,7 @@ pub fn builtin(name: &str) -> Option<Hw> {
             hw(name, k, 1.789, 0.27, 0.34, 0.10, 0.112, &format!("V(1..16) pricing_model.py V_INK_0069A; V(24) receipt 65.911 ms less the same 0.90 ms. {ink}"))
         }
         "gb10_ink_brief" => hw(name, rows((0..24).map(|i| 28.6 + i as f64 * 3.0 / 7.0)), 1.789, 0.27, 0.34, 0.10, 0.112,
-            &format!("V(r) = 28.6 + 0.3(r - 1), pricing_model.py V_INK_BRIEF. {ink}")),
+            &format!("V(r) = 28.6 + (3/7)(r - 1), pricing_model.py V_INK_BRIEF. {ink}")),
         "m5u_ink_live" => hw(name,
             vec![(1.0, 13.48), (2.0, 14.76), (3.0, 15.43), (4.0, 16.14), (5.0, 17.83), (6.0, 18.99), (7.0, 20.11), (8.0, 20.96), (12.0, 25.66), (16.0, 30.01), (24.0, 52.43)],
             1.838, 8.79, 0.34, 0.05, 0.070, &format!("V knots at rows 1..8, 12, 16, 24 measured 2026-12-08 (Metal warm log). {m5}")),
@@ -468,6 +468,8 @@ pub struct Base {
     pub el: f64,
     pub v_ms: f64,
     pub v_dyn: f64,
+    /// Mean profile latency of the rows the selected rounds verify today.
+    pub v_curve: f64,
     pub draft_ms: f64,
     pub absorb_ms: f64,
     pub toks: f64,
@@ -485,10 +487,11 @@ impl Base {
 /// round measured them.
 pub fn base(t: &Trace, sel: &[u32], hw: &Hw) -> Base {
     let (mut v, mut d, mut measured) = (0.0, 0.0, 0u64);
-    let mut saved = 0.0;
+    let (mut saved, mut curve) = (0.0, 0.0);
     for &i in sel {
         let r = t.rounds[i as usize];
         let full = hw.v(1.0 + r.k_draft as f64);
+        curve += full;
         if r.k_accepted + 1 < r.k_draft {
             saved += full - hw.v(2.0 + r.k_accepted as f64);
         }
@@ -514,6 +517,7 @@ pub fn base(t: &Trace, sel: &[u32], hw: &Hw) -> Base {
         v_ms,
         // Apply paired curve deltas, never a curve median against a measured mean.
         v_dyn: v_ms - saved / n,
+        v_curve: curve / n,
         draft_ms,
         absorb_ms: hw.absorb_ms,
         toks: tps(el, v_ms, draft_ms, hw.absorb_ms),
@@ -567,6 +571,9 @@ pub fn waterfall(t: &Trace, sel: &[u32], hw: &Hw, b: &Base, x: &Extra) -> J {
         toks
     };
     add("1_baseline", "measured", b.el, b.v_ms, b.draft_ms, vec![]);
+    // A static K moves the curve by its distance from the rows drafted today, so a measured
+    // baseline keeps its own level and an unchanged K prices as the baseline.
+    let v_static = |k: f64| hw.v(k + 1.0) + (b.v_ms - b.v_curve);
     let mut k_best = (0u16, 0.0, 0.0);
     for k in 1..=x.k_max as usize {
         let el: f64 = ka
@@ -575,7 +582,7 @@ pub fn waterfall(t: &Trace, sel: &[u32], hw: &Hw, b: &Base, x: &Extra) -> J {
             .map(|(a, &c)| c as f64 * a.min(k) as f64)
             .sum::<f64>()
             / n;
-        let toks = b.price(el, hw.v(k as f64 + 1.0), b.draft_ms);
+        let toks = b.price(el, v_static(k as f64), b.draft_ms);
         if toks > k_best.2 {
             k_best = (k as u16, el, toks);
         }
@@ -589,7 +596,7 @@ pub fn waterfall(t: &Trace, sel: &[u32], hw: &Hw, b: &Base, x: &Extra) -> J {
                 "exact"
             },
             k_best.1,
-            hw.v(k_best.0 as f64 + 1.0),
+            v_static(k_best.0 as f64),
             b.draft_ms,
             vec![("K", J::U(k_best.0 as u64))],
         );

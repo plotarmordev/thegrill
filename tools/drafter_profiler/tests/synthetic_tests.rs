@@ -1528,3 +1528,136 @@ fn oversized_round_is_rejected_not_a_panic() {
     let packed = io::pack(&t);
     assert!(matches!(io::parse(&packed), Err(e) if e.contains("k_draft 40 exceeds")));
 }
+
+#[test]
+fn parallel_shards_cover_small_selections_in_order() {
+    // 9 rounds over 8 threads used to hand the seventh shard the bounds 14..9
+    for n in 1..=64 {
+        for threads in 1..=8 {
+            let mut cover = vec![0u8; n];
+            for (a, b) in passes::parallel(n, threads, |a, b| (a, b)) {
+                assert!(a <= b && b <= n, "n {n}, {threads} threads: shard {a}..{b}");
+                for c in &mut cover[a..b] {
+                    *c += 1;
+                }
+            }
+            assert!(
+                cover.iter().all(|&c| c == 1),
+                "n {n}, {threads} threads: every index in exactly one shard"
+            );
+        }
+    }
+}
+
+#[test]
+fn frontier_thresholds_are_quantiles() {
+    let mut t = passes::geometric(0.6, 4, 96);
+    for (i, x) in t.slots.to_mut().iter_mut().enumerate() {
+        x.mid_reject_logit = ((i * 7) % 23) as f32;
+    }
+    t.hdr.flags |= F_HAS_MIDPROBE;
+    let r = report(&t, &hw::builtin("m5u_ink_live").unwrap());
+    let J::A(rows) = get(&r, &["cascade_breaker", "m7", "frontier"]) else {
+        panic!("frontier")
+    };
+    let theta: Vec<f64> = rows.iter().map(|row| num(row, &["theta"])).collect();
+    assert_eq!(theta.len(), 24);
+    assert!(
+        theta.windows(2).all(|w| w[0] <= w[1]),
+        "thresholds must rise with the quantile: {theta:?}"
+    );
+}
+
+#[test]
+fn waterfall_prices_the_best_sweep_cell() {
+    let (round, slots) = chain(0, 0, 1, 1);
+    let trace = make(vec![round], slots, |t| {
+        t.hdr.flags |= F_IS_SAMPLED;
+        t.hdr.temp_target = 0.7;
+        t.hdr.top_p_target = 0.95;
+        t.hdr.topk_width = 1;
+        t.topk = Some(Cow::Owned(vec![TopKRec {
+            tok_id: 7,
+            target_logp_t1: 0.0,
+            draft_logp_t1: 0.0,
+        }]));
+    });
+    let bytes = io::pack(&trace);
+    let t = io::parse(&bytes).unwrap();
+    let r = report(&t, &hw::builtin("gb10_ink_0069a").unwrap());
+    let row = step_row(&r, "6_m3_ot_maxblock");
+    assert_eq!(get(row, &["status"]).str(), Some("simulated"));
+    assert_eq!(num(row, &["EL"]), num(&r, &["m3_sweep", "best", "EL"]));
+}
+
+#[test]
+fn static_k_on_a_measured_trace_is_priced_by_the_curve_delta() {
+    // k = 4 everywhere with no round accepting more, so the best static K is the drafted length
+    // and the row must price as the measured baseline, not as the profile curve
+    let (mut rounds, mut slots) = (Vec::new(), Vec::new());
+    for (i, ka) in [2, 4, 1, 3, 0, 4, 2, 1].into_iter().enumerate() {
+        let (mut r, s) = chain(i, 0, ka, 4);
+        r.verify_us = 40_000;
+        r.draft_us = 1_789;
+        rounds.push(r);
+        slots.extend(s);
+    }
+    let t = make(rounds, slots, |_| {});
+    for name in ["gb10_ink_0069a", "gb10_ink_brief"] {
+        let r = report(&t, &hw::builtin(name).unwrap());
+        let row = step_row(&r, "2_static_k_star");
+        assert_eq!(num(row, &["K"]), 4.0, "{name}");
+        assert!((num(row, &["verify_ms"]) - 40.0).abs() < 1e-9, "{name}");
+        assert!(num(row, &["gain_pct"]).abs() < 1e-9, "{name}");
+    }
+}
+
+#[test]
+fn recurrence_without_sequences_counts_repeated_misses() {
+    // no prompt sequences, so each prompt's judged targets are its universe: token 5 is rejected
+    // in every round of prompt 1, and all but its first reject repeat inside the prompt
+    let (mut rounds, mut slots) = (Vec::new(), Vec::new());
+    for pid in [0, 1, 1, 1] {
+        let (r, s) = chain(rounds.len(), pid, 0, 3);
+        rounds.push(r);
+        slots.extend(s.into_iter().map(|x| SlotRec { target_tok: 5, ..x }));
+    }
+    let t = make(rounds, slots, |_| {});
+    let s = sam_shift::shift(&t, &all(&t), 50);
+    assert_eq!(num(&s, &["recurrence", "rejects"]), 4.0);
+    assert_eq!(num(&s, &["recurrence", "r_repeat_pct"]), 50.0);
+}
+
+#[test]
+fn compare_throughput_prices_only_the_joined_rounds() {
+    // A carries 40 extra full-accept rounds that B lacks; they lift A's own trace, no joined round
+    let (b, extra) = (passes::geometric(0.7, 4, 60), passes::geometric(1.0, 4, 40));
+    let a = make(
+        b.rounds
+            .iter()
+            .copied()
+            .chain(extra.rounds.iter().copied().map(|mut r| {
+                r.prompt_id = 900;
+                r.slot_offset += b.slots.len() as u32;
+                r
+            }))
+            .collect(),
+        b.slots
+            .iter()
+            .copied()
+            .chain(extra.slots.iter().copied().map(|mut x| {
+                x.round_idx += b.rounds.len() as u32;
+                x
+            }))
+            .collect(),
+        |_| {},
+    );
+    let c = compare::run(&a, &b, &hw::builtin("m5u_ink_live").unwrap(), 50, false).unwrap();
+    assert_eq!(num(&c, &["matched", "pct_of_a"]), 60.0);
+    assert_eq!(num(&c, &["paired", "delta_EL"]), 0.0);
+    assert_eq!(
+        num(&c, &["paired", "delta_toks"]),
+        0.0,
+        "throughput must come from the joined rounds, like delta_EL"
+    );
+}

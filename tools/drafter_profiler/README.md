@@ -52,7 +52,7 @@ summary `.json`; the profiler reads `.dprf`.
 | You have | Do this |
 |---|---|
 | per-slot captures (tokens, ranks, top-k, entropies) | `TraceEmitter`, or `.npz` / `.jsonl` arrays named like the `round` arguments, then `emit_trace.py` to `.dprf` |
-| an existing summary (`k1`, `E7`) | `{"k1_pct": 63.07, "E7": 1.40625, "rounds": 352}` through `emit_trace.py`; only the baseline and k = 1 are exact, every other row is labelled as a bound |
+| an existing summary (`k1`, `E7`) | `{"k1_pct": 63.07, "E7": 1.40625, "rounds": 352}` through `emit_trace.py`; the baseline and k = 1 match the quoted values only to within the rounding of whole rounds (the rebuilt k1 and E[L] are in the header's `drafter_id`), and every other row is labelled as a bound |
 
 ## What it answers
 
