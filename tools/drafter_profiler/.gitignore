@@ -1,0 +1,3 @@
+# Build products and staged binaries stay on disk only.
+/target/
+/dist/
